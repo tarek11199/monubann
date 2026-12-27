@@ -1,0 +1,3200 @@
+name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dokploy_version:
+        description: "Dokploy version ('latest', 'canary', or release tag e.g. 'v0.31.2')"
+        required: true
+        default: 'latest'
+        type: string
+      duration_minutes:
+        description: 'Session duration in minutes (max 350 due to GitHub 6h job limit)'
+        required: true
+        default: '330'
+        type: string
+      free_disk_space:
+        description: 'Remove unused runner SDKs in background to free ~25GB'
+        required: true
+        default: true
+        type: boolean
+      domain:
+        description: 'Cloudflare root domain (keep "auto" to auto-detect from tunnel)'
+        required: false
+        default: 'auto'
+        type: string
+      panel_subdomain:
+        description: 'Subdomain routed to Dokploy panel (port 3000)'
+        required: true
+        default: 'dokploy'
+        type: string
+      enable_backup_sync:
+        description: 'Full /var/lib/docker + /etc/dokploy snapshot restore & realtime sync'
+        required: true
+        default: true
+        type: boolean
+      restore_snapshot:
+        description: 'Snapshot to restore: latest, prev-1, or prev-2 (rollback)'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - prev-1
+          - prev-2
+      auto_renew:
+        description: '24/7 Auto-Renewal: automatically trigger next session before shutdown'
+        required: true
+        default: true
+        type: boolean
+      handoff_url:
+        description: '[Auto-set on handoff] Old runner URL for direct P2P backup transfer'
+        required: false
+        default: ''
+        type: string
+      handoff_token:
+        description: '[Auto-set on handoff] One-time secret token for direct P2P handoff'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  dokploy:
+    name: Run Dokploy + Cloudflare + Full-Engine Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      actions: write
+      contents: read
+    env:
+      HO_PLATFORM: dokploy
+
+    steps:
+      - name: Install Helpers & Pre-Fetch Full Snapshot (Parallel)
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          FREE_DISK: ${{ inputs.free_disk_space }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+          HANDOFF_URL: ${{ inputs.handoff_url }}
+          HANDOFF_TOKEN: ${{ inputs.handoff_token }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          t0=$(date +%s)
+
+          ADVERTISE_ADDR=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)
+          if [ -z "$ADVERTISE_ADDR" ]; then
+            ADVERTISE_ADDR=$(hostname -I | awk '{print $1}')
+          fi
+          echo "Detected ADVERTISE_ADDR=$ADVERTISE_ADDR"
+          echo "ADVERTISE_ADDR=$ADVERTISE_ADDR" >> "$GITHUB_ENV"
+
+          for port in 80 443 3000; do
+            if sudo ss -tulpn | grep -q ":${port} "; then
+              echo "Port ${port} is currently in use:"
+              sudo ss -tulpn | grep ":${port} "
+              exit 1
+            fi
+          done
+
+          cat << 'PYEOF' > /tmp/gh_release_sync.py
+          import concurrent.futures, glob, hashlib, json, os, shutil, subprocess, sys, threading, time
+
+          CHUNK_LIMIT = 500 * 1024 * 1024  # 500 MiB chunks for fast parallel upload/restore
+          MAX_PARTS_PER_REPO = 15  # 15 x 500 MiB = ~7.5 GB per private repo
+          TAG_MAP = {"latest": "dokploy-full-snapshot", "prev-1": "dokploy-full-prev-1", "prev-2": "dokploy-full-prev-2"}
+          TAG = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "dokploy-full-snapshot")
+          PREFIX = "dokploy-full.tar.zst."
+          REL_TITLE = "Dokploy Full-Engine Snapshot"
+          REL_BODY = "Complete /var/lib/docker + /etc/dokploy snapshot"
+
+          def resolve_via_public_dns(host):
+              for dns in ("1.1.1.1", "8.8.8.8"):
+                  p = subprocess.run(["dig", f"@{dns}", "+short", "A", host], capture_output=True, text=True)
+                  for line in p.stdout.splitlines():
+                      line = line.strip()
+                      if line and line[0].isdigit():
+                          return line
+              return None
+
+          _DNS_OPTS = None
+          CACHE_DIR = "/tmp/cf_router"
+          ID_CACHE_FILE = os.path.join(CACHE_DIR, "gh_id_cache.json")
+          ETAG_CACHE_FILE = os.path.join(CACHE_DIR, "gh_etag_cache.json")
+          _CACHE_LOCK = threading.RLock()
+          _ID_CACHE = None
+          _ETAG_CACHE = None
+
+          def _load_json(path, default):
+              try:
+                  if os.path.exists(path):
+                      with open(path, "r", encoding="utf-8") as f:
+                          return json.load(f)
+              except Exception:
+                  pass
+              return default
+
+          def _save_json(path, obj):
+              try:
+                  os.makedirs(os.path.dirname(path), exist_ok=True)
+                  tmp = path + ".tmp"
+                  with open(tmp, "w", encoding="utf-8") as f:
+                      json.dump(obj, f)
+                  os.replace(tmp, path)
+              except Exception:
+                  pass
+
+          def get_id_cache():
+              global _ID_CACHE
+              with _CACHE_LOCK:
+                  if _ID_CACHE is None:
+                      _ID_CACHE = _load_json(ID_CACHE_FILE, {"repos": [], "user_login": "", "releases": {}})
+                      _ID_CACHE.setdefault("repos", [])
+                      _ID_CACHE.setdefault("user_login", "")
+                      _ID_CACHE.setdefault("releases", {})
+                  return _ID_CACHE
+
+          def save_id_cache():
+              with _CACHE_LOCK:
+                  if _ID_CACHE is not None:
+                      _save_json(ID_CACHE_FILE, _ID_CACHE)
+
+          def get_etag_cache():
+              global _ETAG_CACHE
+              with _CACHE_LOCK:
+                  if _ETAG_CACHE is None:
+                      _ETAG_CACHE = _load_json(ETAG_CACHE_FILE, {})
+                  return _ETAG_CACHE
+
+          def save_etag_cache():
+              with _CACHE_LOCK:
+                  if _ETAG_CACHE is not None:
+                      _save_json(ETAG_CACHE_FILE, _ETAG_CACHE)
+
+          def _parse_headers(hdr_path):
+              hdrs = {}
+              try:
+                  with open(hdr_path, "r", encoding="utf-8", errors="ignore") as f:
+                      for line in f:
+                          if line.startswith("HTTP/"):
+                              hdrs = {}
+                          elif ":" in line:
+                              k, _, v = line.partition(":")
+                              hdrs[k.strip().lower()] = v.strip()
+              except Exception:
+                  pass
+              return hdrs
+
+          def curl_opts():
+              global _DNS_OPTS
+              if _DNS_OPTS is None:
+                  opts = []
+                  for h in ("api.github.com", "uploads.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+                      ip = resolve_via_public_dns(h)
+                      if ip:
+                          opts.extend(["--resolve", f"{h}:443:{ip}"])
+                  _DNS_OPTS = opts
+              return _DNS_OPTS
+
+          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json", use_etag=False):
+              # Retry on GitHub rate limit (403/429) and 5xx honoring Retry-After / X-RateLimit-Reset.
+              # For GET requests with use_etag=True, sends If-None-Match so 304 responses cost 0 quota.
+              import time as _time, tempfile
+              last = None
+              etag_entry = get_etag_cache().get(url) if (method == "GET" and use_etag) else None
+              for attempt in range(6):
+                  hdr_fd, hdr_path = tempfile.mkstemp(prefix="gh_hdr_")
+                  os.close(hdr_fd)
+                  try:
+                      tmo = "300" if file_path is not None else "45"
+                      cmd = ["curl", "-sSL", "--http2", "--connect-timeout", "10", "--max-time", tmo, "-D", hdr_path, "-w", "\n%{http_code}", "-X", method,
+                             "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+                      if etag_entry and etag_entry.get("etag"):
+                          cmd.extend(["-H", f"If-None-Match: {etag_entry['etag']}"])
+                      cmd.extend(curl_opts())
+                      if data is not None:
+                          cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
+                      if file_path is not None:
+                          cmd.extend(["-H", "Content-Type: application/octet-stream", "-T", file_path])
+                      cmd.append(url)
+                      r = subprocess.run(cmd, capture_output=True, text=True)
+                      body, _, code = r.stdout.rpartition("\n")
+                      code = code.strip()
+                      hdrs = _parse_headers(hdr_path)
+                  finally:
+                      try:
+                          os.remove(hdr_path)
+                      except OSError:
+                          pass
+
+                  if code == "304" and etag_entry and "body" in etag_entry:
+                      r.stdout = etag_entry["body"]
+                      r.returncode = 0
+                      return r
+                  if code.isdigit() and int(code) < 400:
+                      if method == "GET" and use_etag and hdrs.get("etag"):
+                          with _CACHE_LOCK:
+                              get_etag_cache()[url] = {"etag": hdrs["etag"], "body": body}
+                          save_etag_cache()
+                      r.stdout = body
+                      r.returncode = 0
+                      return r
+
+                  r.stdout = body
+                  r.returncode = 1
+                  last = r
+                  if code in ("403", "429") or (code.isdigit() and int(code) >= 500):
+                      wait = None
+                      if hdrs.get("retry-after", "").isdigit():
+                          wait = int(hdrs["retry-after"]) + 2
+                      elif hdrs.get("x-ratelimit-remaining") == "0" and hdrs.get("x-ratelimit-reset", "").isdigit():
+                          wait = max(5, int(hdrs["x-ratelimit-reset"]) - int(_time.time()) + 2)
+                      if wait is None:
+                          wait = min(300, 20 * (2 ** attempt))
+                      wait = min(360, max(5, wait))
+                      print(f"[RATE-LIMIT] GitHub API {code} on {method} {url.split('?')[0]} — retry {attempt+1}/6 in {wait}s (rem={hdrs.get('x-ratelimit-remaining', '?')})", flush=True)
+                      _time.sleep(wait)
+                      continue
+                  return r
+              return last
+
+          def shard_repo(base_repo, shard_idx):
+              return base_repo if shard_idx == 0 else f"{base_repo}-{shard_idx + 1}"
+
+          def ensure_repo(target_repo, base_repo, token):
+              cache = get_id_cache()
+              if target_repo in cache["repos"]:
+                  return target_repo
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}", token, use_etag=True)
+              if r.returncode == 0:
+                  with _CACHE_LOCK:
+                      if target_repo not in cache["repos"]:
+                          cache["repos"].append(target_repo)
+                  save_id_cache()
+                  return target_repo
+              if target_repo == base_repo:
+                  return base_repo
+              owner, rname = target_repo.split("/", 1)
+              login = cache.get("user_login", "")
+              if not login:
+                  u = api_req("GET", "https://api.github.com/user", token, use_etag=True)
+                  if u.returncode == 0:
+                      login = json.loads(u.stdout).get("login", "")
+                      with _CACHE_LOCK:
+                          cache["user_login"] = login
+                      save_id_cache()
+              is_user = login.lower() == owner.lower()
+              endpoint = "https://api.github.com/user/repos" if is_user else f"https://api.github.com/orgs/{owner}/repos"
+              cr = api_req("POST", endpoint, token, data={"name": rname, "private": True, "auto_init": True, "description": "Auto-created backup shard"})
+              if cr.returncode == 0:
+                  print(f"[AUTO-REPO] Created private backup repo: {target_repo}")
+                  with _CACHE_LOCK:
+                      if target_repo not in cache["repos"]:
+                          cache["repos"].append(target_repo)
+                  save_id_cache()
+                  return target_repo
+              print(f"[WARN] Could not auto-create {target_repo} (token needs repo-create permission); using {base_repo}.")
+              return base_repo
+
+          def ensure_not_empty(target_repo, token):
+              c = api_req("GET", f"https://api.github.com/repos/{target_repo}/commits?per_page=1", token)
+              if c.returncode == 0 and c.stdout.strip().startswith("[") and len(json.loads(c.stdout)) > 0:
+                  return
+              import base64
+              readme_b64 = base64.b64encode(b"# Backup Storage\n").decode("ascii")
+              ir = api_req("PUT", f"https://api.github.com/repos/{target_repo}/contents/README.md", token, data={"message": "Initialize backup repository", "content": readme_b64})
+              if ir.returncode == 0:
+                  print(f"[AUTO-INIT] Initialized empty repo {target_repo} with README.md")
+
+          def get_or_create_release(target_repo, token, tag_name=None, force_refresh=False):
+              t = tag_name or TAG
+              ckey = f"{target_repo}:{t}"
+              cache = get_id_cache()
+              if not force_refresh and ckey in cache["releases"]:
+                  return {"id": cache["releases"][ckey], "assets": [], "_cached": True}
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token, use_etag=True)
+              if r.returncode == 0:
+                  rel = json.loads(r.stdout)
+                  with _CACHE_LOCK:
+                      cache["releases"][ckey] = rel["id"]
+                  save_id_cache()
+                  return rel
+              cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0 and "422" in (cr.stderr or ""):
+                  ensure_not_empty(target_repo, token)
+                  r2 = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token, use_etag=True)
+                  if r2.returncode == 0:
+                      rel = json.loads(r2.stdout)
+                      with _CACHE_LOCK:
+                          cache["releases"][ckey] = rel["id"]
+                      save_id_cache()
+                      return rel
+                  cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0:
+                  raise RuntimeError(f"Release error on {target_repo}: {cr.stderr}")
+              rel = json.loads(cr.stdout)
+              with _CACHE_LOCK:
+                  cache["releases"][ckey] = rel["id"]
+              save_id_cache()
+              return rel
+
+          def download_direct_url(repo, tag, fname, out_p):
+              # Works with 0 REST API calls for public repos (direct CDN download).
+              # Private repos return 404/403 here; callers fall back to API asset URL.
+              direct_url = f"https://github.com/{repo}/releases/download/{tag}/{fname}"
+              tmp_p = out_p + ".part"
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180"] + curl_opts() + ["-o", tmp_p, direct_url], capture_output=True, text=True)
+              if dl.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
+                  os.replace(tmp_p, out_p)
+                  return os.path.getsize(out_p)
+              if os.path.exists(tmp_p):
+                  os.remove(tmp_p)
+              return 0
+
+          def download_asset(asset_url, out_p, token, repo=None, tag=None, fname=None):
+              if repo and tag and fname:
+                  sz = download_direct_url(repo, tag, fname, out_p)
+                  if sz > 0:
+                      return sz
+              tmp_p = out_p + ".part"
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
+              if dl.returncode != 0:
+                  if os.path.exists(tmp_p):
+                      os.remove(tmp_p)
+                  raise RuntimeError(f"Failed downloading {os.path.basename(out_p)}: {dl.stderr}")
+              os.replace(tmp_p, out_p)
+              return os.path.getsize(out_p)
+
+          def drop_asset(repo, rel_id, name, token):
+              """Delete a leftover asset by name, using a live list (the cached release has no asset list)."""
+              for page in range(1, 11):
+                  r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100&page={page}", token)
+                  if r.returncode != 0:
+                      return
+                  items = json.loads(r.stdout)
+                  for a in items:
+                      if a["name"] == name:
+                          api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}", token)
+                          print(f"[SYNC-BACKUP] Removed leftover {name} from an interrupted backup", flush=True)
+                          return
+                  if len(items) < 100:
+                      return
+
+          def post_asset(repo, rel_id, bname, token, path):
+              why = ""
+              for attempt in range(4):
+                  up = api_req("POST", f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets?name=new_{bname}", token, file_path=path)
+                  if up.returncode == 0:
+                      return up
+                  why = ((up.stdout or "").strip()[:300] + " " + (up.stderr or "").strip()[:200]).strip()
+                  drop_asset(repo, rel_id, f"new_{bname}", token)
+                  time.sleep(2 * (attempt + 1))
+              raise RuntimeError(f"Upload failed for {bname} to {repo}: {why or 'no answer from GitHub'}")
+
+          def upload_files_to_tag(base_repo, token, tag_name, files):
+              if not files:
+                  return
+              rel_cache = {base_repo: get_or_create_release(base_repo, token, tag_name, force_refresh=True)}
+              files = sorted(files)
+              meta_list = []
+              for idx, fp in enumerate(files):
+                  bname = os.path.basename(fp)
+                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
+                  actual_repo = ensure_repo(desired_repo, base_repo, token)
+                  if actual_repo not in rel_cache:
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, tag_name, force_refresh=True)
+                  rel = rel_cache[actual_repo]
+                  for a in rel.get("assets", []):
+                      if a["name"] == f"new_{bname}":
+                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                  meta_list.append((fp, bname, actual_repo, rel["id"]))
+
+              def _up(item):
+                  fp, bname, actual_repo, rel_id = item
+                  up = post_asset(actual_repo, rel_id, bname, token, fp)
+                  return {"name": bname, "repo": actual_repo, "size": os.path.getsize(fp), "asset_id": json.loads(up.stdout)["id"]}
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                  uploaded_parts = list(ex.map(_up, meta_list))
+
+              for trepo, rel in rel_cache.items():
+                  for a in rel.get("assets", []):
+                      if not a["name"].startswith("new_"):
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]})
+              mpath = os.path.join(os.path.dirname(files[0]), "_hist_manifest.json")
+              with open(mpath, "w") as mf:
+                  json.dump({"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=mpath)
+              os.remove(mpath)
+
+          def safe_vol_id(vol_name):
+              return hashlib.md5(vol_name.encode("utf-8")).hexdigest()[:12]
+
+          def parallel_upload_stdin(base_repo, token, target_dir, prefix, start_shard_offset=0):
+              os.makedirs(target_dir, exist_ok=True)
+              rel_cache = {base_repo: get_or_create_release(base_repo, token, TAG_MAP["latest"])}
+              lock = threading.Lock()
+              sem = threading.Semaphore(3)
+              futures = []
+              idx = 0
+              buf_size = 8 * 1024 * 1024
+
+              def _upload_chunk(chunk_path, bname, actual_repo, rel_id, size_bytes):
+                  try:
+                      up = post_asset(actual_repo, rel_id, bname, token, chunk_path)
+                      aid = json.loads(up.stdout)["id"]
+                      return {"name": bname, "repo": actual_repo, "size": size_bytes, "asset_id": aid}
+                  finally:
+                      if os.path.exists(chunk_path):
+                          os.remove(chunk_path)
+                      sem.release()
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                  while True:
+                      sem.acquire()
+                      suffix = chr(97 + (idx // 26) % 26) + chr(97 + idx % 26)
+                      if idx >= 676:
+                          suffix = chr(97 + (idx // 676)) + suffix
+                      bname = f"{prefix}{suffix}"
+                      chunk_path = os.path.join(target_dir, bname)
+                      written = 0
+                      with open(chunk_path, "wb") as out_f:
+                          while written < CHUNK_LIMIT:
+                              to_read = min(buf_size, CHUNK_LIMIT - written)
+                              data = sys.stdin.buffer.read(to_read)
+                              if not data:
+                                  break
+                              out_f.write(data)
+                              written += len(data)
+                      if written == 0:
+                          os.remove(chunk_path)
+                          sem.release()
+                          break
+
+                      with lock:
+                          desired_repo = shard_repo(base_repo, (start_shard_offset + idx) // MAX_PARTS_PER_REPO)
+                          actual_repo = ensure_repo(desired_repo, base_repo, token)
+                          if actual_repo not in rel_cache:
+                              rel_cache[actual_repo] = get_or_create_release(actual_repo, token, TAG_MAP["latest"])
+                          rel = rel_cache[actual_repo]
+                          for a in rel.get("assets", []):
+                              if a["name"] == f"new_{bname}":
+                                  api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                          rel_id = rel["id"]
+
+                      futures.append(ex.submit(_upload_chunk, chunk_path, bname, actual_repo, rel_id, written))
+                      idx += 1
+
+                  uploaded_parts = [f.result() for f in futures]
+
+              uploaded_parts.sort(key=lambda x: x["name"])
+              return uploaded_parts, rel_cache
+
+          mode = sys.argv[1]
+          target_dir = sys.argv[2]
+          token = os.environ["GH_TOKEN"]
+          base_repo = os.environ["GH_REPO"]
+
+          if mode == "download":
+              os.makedirs(target_dir, exist_ok=True)
+              dl_tag = TAG
+              # Zero-API-call fast path: try direct release download URLs first (public repos).
+              # For private repos, direct URL returns 404 and we seamlessly fall back to ETag-cached REST API.
+              print(f"[DL] Checking direct URL manifest for {dl_tag}...", flush=True)
+              direct_v4 = os.path.join(target_dir, "vol_manifest.json")
+              if download_direct_url(base_repo, dl_tag, "vol_manifest.json", direct_v4) > 0:
+                  with open(direct_v4, "r") as f:
+                      v4 = json.load(f)
+                  with open(os.path.join(target_dir, "_fmt"), "w") as ff:
+                      ff.write("v4")
+                  tasks = []
+                  all_entries = [("core", v4["core"])] if v4.get("core") else []
+                  for vn, vi in v4.get("volumes", {}).items():
+                      all_entries.append((f"vol:{vn}", vi))
+                  for _, info in all_entries:
+                      for pt in info.get("parts", []):
+                          tasks.append((pt["repo"], dl_tag, pt["name"], os.path.join(target_dir, pt["name"])))
+                  total = 0
+                  ok_direct = True
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                      futs = [ex.submit(download_direct_url, rp, tg, fn, op) for rp, tg, fn, op in tasks]
+                      for fut in concurrent.futures.as_completed(futs):
+                          sz = fut.result()
+                          if sz <= 0:
+                              ok_direct = False
+                          total += sz
+                  if ok_direct and tasks:
+                      print(f"Downloaded v4 snapshot via DIRECT URL (0 API calls, {len(tasks)} part(s), {total:,} bytes) from '{dl_tag}'")
+                      sys.exit(0)
+              print(f"[DL] Fetching release metadata via API for {dl_tag}...", flush=True)
+              r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token, use_etag=True)
+              if r.returncode != 0 and dl_tag != TAG_MAP["latest"]:
+                  print(f"[ROLLBACK] Snapshot '{dl_tag}' not found — falling back to 'latest'.")
+                  dl_tag = TAG_MAP["latest"]
+                  r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token, use_etag=True)
+              if r.returncode != 0:
+                  print("No existing snapshot release found (fresh run).")
+                  sys.exit(2)
+              rel = json.loads(r.stdout)
+
+              v4_asset = next((a for a in rel.get("assets", []) if a["name"] == "vol_manifest.json"), None)
+              if v4_asset:
+                  mpath = os.path.join(target_dir, "vol_manifest.json")
+                  download_asset(v4_asset["url"], mpath, token)
+                  with open(mpath, "r") as f:
+                      v4 = json.load(f)
+                  with open(os.path.join(target_dir, "_fmt"), "w") as ff:
+                      ff.write("v4")
+                  rel_cache = {base_repo: rel}
+                  tasks = []
+                  all_entries = []
+                  if v4.get("core"):
+                      all_entries.append(("core", v4["core"]))
+                  for vname, vinfo in v4.get("volumes", {}).items():
+                      all_entries.append((f"vol:{vname}", vinfo))
+                  for _, info in all_entries:
+                      for part in info.get("parts", []):
+                          prepo = part["repo"]
+                          if prepo not in rel_cache:
+                              rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token, use_etag=True)
+                              if rr.returncode != 0:
+                                  print(f"[ERROR] Missing shard repo {prepo}")
+                                  sys.exit(1)
+                              rel_cache[prepo] = json.loads(rr.stdout)
+                          asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
+                          if not asset:
+                              print(f"[ERROR] Missing part {part['name']} in {prepo}")
+                              sys.exit(1)
+                          tasks.append((asset["url"], os.path.join(target_dir, part["name"])))
+                  total = 0
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                      futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
+                      for fut in concurrent.futures.as_completed(futs):
+                          total += fut.result()
+                  print(f"Downloaded v4 incremental snapshot ({len(tasks)} part(s), {total:,} bytes) from '{dl_tag}'")
+                  sys.exit(0)
+
+              manifest_asset = next((a for a in rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              tasks = []
+              if manifest_asset:
+                  mpath = os.path.join(target_dir, "manifest.json")
+                  download_asset(manifest_asset["url"], mpath, token)
+                  with open(mpath, "r") as mf:
+                      manifest = json.load(mf)
+                  rel_cache = {base_repo: rel}
+                  for part in manifest.get("parts", []):
+                      prepo = part["repo"]
+                      if prepo not in rel_cache:
+                          rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token, use_etag=True)
+                          if rr.returncode != 0:
+                              print(f"[ERROR] Missing shard repo {prepo}")
+                              sys.exit(1)
+                          rel_cache[prepo] = json.loads(rr.stdout)
+                      asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
+                      if not asset:
+                          print(f"[ERROR] Missing part {part['name']} in {prepo}")
+                          sys.exit(1)
+                      tasks.append((asset["url"], os.path.join(target_dir, part["name"])))
+              else:
+                  assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith(PREFIX)], key=lambda x: x["name"])
+                  tasks = [(a["url"], os.path.join(target_dir, a["name"])) for a in assets]
+
+              if not tasks:
+                  print("No snapshot parts found in release (fresh run).")
+                  sys.exit(2)
+
+              with open(os.path.join(target_dir, "_parts.json"), "w") as pf:
+                  json.dump([os.path.basename(p) for _, p in tasks], pf)
+              with open(os.path.join(target_dir, "_fmt"), "w") as ff:
+                  ff.write("v3")
+
+              total = 0
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                  futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
+                  for fut in concurrent.futures.as_completed(futs):
+                      total += fut.result()
+              print(f"Downloaded {len(tasks)} snapshot part(s) from '{dl_tag}' ({total:,} bytes total)")
+              sys.exit(0)
+
+          elif mode == "feed_stream":
+              with open(os.path.join(target_dir, "_parts.json"), "r") as pf:
+                  part_names = json.load(pf)
+              rc_path = os.path.join(target_dir, "dl_rc")
+              for pname in part_names:
+                  ppath = os.path.join(target_dir, pname)
+                  while not os.path.exists(ppath):
+                      if os.path.exists(rc_path):
+                          with open(rc_path, "r") as rf:
+                              rc = rf.read().strip()
+                          if rc and rc != "0" and not os.path.exists(ppath):
+                              sys.stderr.write(f"[ERROR] Downloader failed with rc={rc} before {pname}\n")
+                              sys.exit(1)
+                      time.sleep(0.1)
+                  with open(ppath, "rb") as f:
+                      while True:
+                          buf = f.read(8 * 1024 * 1024)
+                          if not buf:
+                              break
+                          sys.stdout.buffer.write(buf)
+                  sys.stdout.buffer.flush()
+                  os.remove(ppath)
+              sys.exit(0)
+
+          elif mode == "restore_v4":
+              with open(os.path.join(target_dir, "vol_manifest.json"), "r") as mf:
+                  v4 = json.load(mf)
+              rc_path = os.path.join(target_dir, "dl_rc")
+              hash_dir = "/tmp/cf_router/vol_hashes"
+              os.makedirs(hash_dir, exist_ok=True)
+              subprocess.run(["sudo", "mkdir", "-p", "/var/lib/docker/volumes"], check=True)
+
+              def _extract_entry(parts, dest_dir, hash_key, hash_val):
+                  for pt in parts:
+                      ppath = os.path.join(target_dir, pt["name"])
+                      while not os.path.exists(ppath):
+                          if os.path.exists(rc_path):
+                              with open(rc_path, "r") as rf:
+                                  rc = rf.read().strip()
+                              if rc and rc != "0" and not os.path.exists(ppath):
+                                  raise RuntimeError(f"Download failed before {pt['name']}")
+                          time.sleep(0.1)
+                  if dest_dir != "/":
+                      subprocess.run(["sudo", "mkdir", "-p", dest_dir], check=True)
+                  proc = subprocess.Popen(["sudo", "tar", "-I", "zstd -d -T0", "-xpf", "-", "-C", dest_dir], stdin=subprocess.PIPE)
+                  for pt in parts:
+                      ppath = os.path.join(target_dir, pt["name"])
+                      with open(ppath, "rb") as f:
+                          while True:
+                              buf = f.read(8 * 1024 * 1024)
+                              if not buf:
+                                  break
+                              proc.stdin.write(buf)
+                      os.remove(ppath)
+                  proc.stdin.close()
+                  if proc.wait() != 0:
+                      raise RuntimeError(f"Extract failed for {hash_key}")
+                  if hash_val:
+                      with open(os.path.join(hash_dir, hash_key), "w") as hf:
+                          hf.write(hash_val)
+
+              if v4.get("core"):
+                  _extract_entry(v4["core"]["parts"], "/", "_core", v4["core"].get("hash", ""))
+              vol_items = list(v4.get("volumes", {}).items())
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  futs = [ex.submit(_extract_entry, info["parts"], "/var/lib/docker/volumes", f"vol_{safe_vol_id(vn)}", info.get("hash", "")) for vn, info in vol_items]
+                  for f in concurrent.futures.as_completed(futs):
+                      f.result()
+              print(f"[RESTORE-V4] Extracted core + {len(vol_items)} volume(s) in parallel.")
+              sys.exit(0)
+
+          elif mode == "rotate_history":
+              if not os.path.isdir(target_dir):
+                  sys.exit(0)
+              parts = sorted(glob.glob(os.path.join(target_dir, f"{PREFIX}*")))
+              if not parts:
+                  shutil.rmtree(target_dir, ignore_errors=True)
+                  sys.exit(0)
+              p1_dir = "/tmp/_prev1_dl"
+              r1 = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{TAG_MAP['prev-1']}", token)
+              if r1.returncode == 0:
+                  rel1 = json.loads(r1.stdout)
+                  os.makedirs(p1_dir, exist_ok=True)
+                  ma1 = next((a for a in rel1.get("assets", []) if a["name"] == "manifest.json"), None)
+                  p1_tasks = []
+                  if ma1:
+                      mp1 = os.path.join(p1_dir, "_m.json")
+                      download_asset(ma1["url"], mp1, token)
+                      with open(mp1, "r") as f:
+                          m1 = json.load(f)
+                      os.remove(mp1)
+                      rc1 = {base_repo: rel1}
+                      for pt in m1.get("parts", []):
+                          if pt["repo"] not in rc1:
+                              rr = api_req("GET", f"https://api.github.com/repos/{pt['repo']}/releases/tags/{TAG_MAP['prev-1']}", token)
+                              if rr.returncode == 0:
+                                  rc1[pt["repo"]] = json.loads(rr.stdout)
+                          if pt["repo"] in rc1:
+                              ast = next((a for a in rc1[pt["repo"]].get("assets", []) if a["name"] == pt["name"]), None)
+                              if ast:
+                                  p1_tasks.append((ast["url"], os.path.join(p1_dir, pt["name"])))
+                  if p1_tasks:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                          for fut in [ex.submit(download_asset, u, p, token) for u, p in p1_tasks]:
+                              fut.result()
+                      upload_files_to_tag(base_repo, token, TAG_MAP["prev-2"], glob.glob(os.path.join(p1_dir, f"{PREFIX}*")))
+                  shutil.rmtree(p1_dir, ignore_errors=True)
+              upload_files_to_tag(base_repo, token, TAG_MAP["prev-1"], parts)
+              shutil.rmtree(target_dir, ignore_errors=True)
+              print("[ROLLBACK] Archived prev-1 & prev-2 rollback snapshots in background.")
+
+          elif mode == "upload_target":
+              target_key = sys.argv[3]
+              target_hash = sys.argv[4]
+              meta_out = sys.argv[5]
+              shard_offset = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+              tprefix = "v4_core.tar.zst." if target_key == "core" else f"v4_vol_{safe_vol_id(target_key[4:])}.tar.zst."
+              uploaded_parts, _ = parallel_upload_stdin(base_repo, token, target_dir, tprefix, start_shard_offset=shard_offset)
+              if not uploaded_parts:
+                  print(f"[ERROR] No data received for {target_key}")
+                  sys.exit(1)
+              with open(meta_out, "w") as mf:
+                  json.dump({"key": target_key, "hash": target_hash, "parts": uploaded_parts}, mf)
+              total = sum(p["size"] for p in uploaded_parts)
+              print(f"[INC-UPLOAD] {target_key}: {len(uploaded_parts)} part(s), {total:,} bytes")
+              sys.exit(0)
+
+          elif mode == "finalize_incremental":
+              active_vols_file = sys.argv[3]
+              with open(active_vols_file, "r") as af:
+                  active_vols = set(line.strip() for line in af if line.strip())
+
+              base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"], force_refresh=True)
+              rel_cache = {base_repo: base_rel}
+              old_v4 = {"version": 4, "core": None, "volumes": {}}
+              v4_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "vol_manifest.json"), None)
+              if v4_asset:
+                  try:
+                      omp = os.path.join(target_dir, "_old_v4.json")
+                      download_asset(v4_asset["url"], omp, token)
+                      with open(omp, "r") as f:
+                          old_v4 = json.load(f)
+                      os.remove(omp)
+                  except Exception:
+                      pass
+
+              new_metas = {}
+              for mp in glob.glob(os.path.join(target_dir, "*.meta.json")):
+                  with open(mp, "r") as f:
+                      m = json.load(f)
+                  new_metas[m["key"]] = m
+
+              final_v4 = {"version": 4, "core": old_v4.get("core"), "volumes": {}}
+              if "core" in new_metas:
+                  final_v4["core"] = {"hash": new_metas["core"]["hash"], "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in new_metas["core"]["parts"]]}
+
+              for vn in sorted(active_vols):
+                  k = f"vol:{vn}"
+                  if k in new_metas:
+                      final_v4["volumes"][vn] = {"hash": new_metas[k]["hash"], "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in new_metas[k]["parts"]]}
+                  elif vn in old_v4.get("volumes", {}):
+                      final_v4["volumes"][vn] = old_v4["volumes"][vn]
+
+              if len(final_v4["volumes"]) == 0 and len(old_v4.get("volumes", {})) > 0:
+                  print("[GUARD] Refusing to overwrite existing snapshot with 0 volumes!")
+                  sys.exit(0)
+
+              keep_names = set()
+              if final_v4.get("core"):
+                  for p in final_v4["core"]["parts"]:
+                      keep_names.add((p["repo"], p["name"]))
+              for vn, vinfo in final_v4["volumes"].items():
+                  for p in vinfo["parts"]:
+                      keep_names.add((p["repo"], p["name"]))
+
+              all_repos = set(r for r, _ in keep_names)
+              for m in new_metas.values():
+                  for p in m["parts"]:
+                      all_repos.add(p["repo"])
+              if old_v4.get("core"):
+                  for p in old_v4["core"].get("parts", []):
+                      all_repos.add(p["repo"])
+              for vinfo in old_v4.get("volumes", {}).values():
+                  for p in vinfo.get("parts", []):
+                      all_repos.add(p["repo"])
+
+              new_part_names = set()
+              for m in new_metas.values():
+                  for p in m["parts"]:
+                      new_part_names.add((p["repo"], p["name"]))
+
+              for trepo in all_repos:
+                  if trepo not in rel_cache:
+                      rr = api_req("GET", f"https://api.github.com/repos/{trepo}/releases/tags/{TAG_MAP['latest']}", token, use_etag=True)
+                      if rr.returncode != 0:
+                          continue
+                      rel_cache[trepo] = json.loads(rr.stdout)
+                  rel = rel_cache[trepo]
+                  for a in rel.get("assets", []):
+                      aname = a["name"]
+                      if aname.startswith("new_"):
+                          continue
+                      if aname == "vol_manifest.json" or aname == "manifest.json" or aname.startswith(PREFIX) or (trepo, aname) in new_part_names or (trepo, aname) not in keep_names:
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+
+              def _rename(p):
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]})
+
+              all_new_parts = [p for m in new_metas.values() for p in m["parts"]]
+              for _p in all_new_parts:
+                  _rename(_p)
+
+              mpath = os.path.join(target_dir, "vol_manifest.json")
+              with open(mpath, "w") as mf:
+                  json.dump(final_v4, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=vol_manifest.json", token, file_path=mpath)
+              os.remove(mpath)
+              print(f"[SYNC-BACKUP] Committed incremental manifest ({len(final_v4['volumes'])} active volumes, {len(new_metas)} updated).")
+              sys.exit(0)
+
+          elif mode == "upload_stream":
+              base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"], force_refresh=True)
+              old_manifest_repos = set()
+              m_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              if m_asset:
+                  try:
+                      mpath = os.path.join(target_dir, "_old_manifest.json")
+                      download_asset(m_asset["url"], mpath, token)
+                      with open(mpath, "r") as mf:
+                          for p in json.load(mf).get("parts", []):
+                              old_manifest_repos.add(p["repo"])
+                      os.remove(mpath)
+                  except Exception:
+                      pass
+
+              uploaded_parts, rel_cache = parallel_upload_stdin(base_repo, token, target_dir, PREFIX)
+              if not uploaded_parts:
+                  print("[ERROR] No snapshot data received!")
+                  sys.exit(1)
+
+              repos_used = set(p["repo"] for p in uploaded_parts)
+              for trepo in repos_used | old_manifest_repos:
+                  if trepo not in rel_cache:
+                      rr = api_req("GET", f"https://api.github.com/repos/{trepo}/releases/tags/{TAG_MAP['latest']}", token, use_etag=True)
+                      if rr.returncode != 0:
+                          continue
+                      rel_cache[trepo] = json.loads(rr.stdout)
+                  rel = rel_cache[trepo]
+                  for a in rel.get("assets", []):
+                      if not a["name"].startswith("new_"):
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]})
+
+              manifest_data = {"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}
+              manifest_path = os.path.join(target_dir, "manifest.json")
+              with open(manifest_path, "w") as mf:
+                  json.dump(manifest_data, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=manifest_path)
+              os.remove(manifest_path)
+              total = sum(p["size"] for p in uploaded_parts)
+              print(f"[SYNC-BACKUP] Uploaded {len(uploaded_parts)} part(s) ({total:,} bytes) across {len(repos_used)} private repo(s) in parallel!")
+
+          elif mode == "check_token":
+              r = api_req("GET", "https://api.github.com/rate_limit", token)
+              if r.returncode != 0:
+                  print(f"[ERROR] BACKUP_GH_TOKEN check failed: expired or invalid!")
+                  sys.exit(1)
+              core = json.loads(r.stdout).get("resources", {}).get("core", {})
+              rem, lim = core.get("remaining", "?"), core.get("limit", "?")
+              print(f"[TOKEN-OK] GitHub API quota: {rem}/{lim} remaining")
+              sys.exit(0)
+          PYEOF
+
+          mkdir -p /tmp/cf_router
+          date +%s > /tmp/cf_router/job_start
+          cat << 'HOPYEOF' > /tmp/handoff.py
+          """Two-phase zero-drop runner handoff (shared by the Dokploy and Coolify workflows).
+
+          OLD runner: prepare -> server            NEW runner: fetch-key -> restore-engine -> check -> final -> golive -> ack
+          The old runner keeps serving until the new one has every app up, holds the last writes, and is on the tunnel.
+          """
+          import hashlib, hmac, http.client, http.server, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
+          import urllib.error, urllib.request
+
+          PLATFORM = os.environ.get("HO_PLATFORM", "dokploy")
+          CTL = "/tmp/cf_router"
+          VOLROOT = "/var/lib/docker/volumes"
+          CFG = {
+              "dokploy": {"root": "/etc/dokploy", "panel": 3000,
+                          "infra": {"cf-auto-proxy", "dokploy-traefik", "dokploy", "dokploy-postgres", "dokploy-redis"}},
+              "coolify": {"root": "/data/coolify", "panel": 8000,
+                          "infra": {"cf-auto-proxy", "coolify", "coolify-db", "coolify-redis", "coolify-realtime",
+                                    "coolify-proxy", "coolify-sentinel"}},
+          }[PLATFORM]
+          ROOT = CFG["root"]
+          STAGE = f"{ROOT}/_handoff"                    # travels inside the snapshot, removed after restore
+          SPECS = f"{ROOT}/_handoff_engine.json"        # also kept in the GitHub Releases backup
+          EXPECTED = f"{CTL}/expected.json"
+          PENDING = f"{CTL}/pending.json"
+          MARKER = f"{CTL}/handoff_marker"
+          DB_RE = re.compile(r"postgres|postgis|pgvector|timescale|mysql|mariadb|percona|mongo|redis|valkey|keydb|dragonfly|"
+                             r"clickhouse|influx|elasticsearch|opensearch|meilisearch|typesense|qdrant|couchdb|rabbitmq|neo4j|cassandra", re.I)
+          REQ_HOLD_MAX = 88      # Cloudflare cuts a silent request at ~100s
+          HOLD_MAX = 150         # give up the final sync after this and keep serving from the old runner
+          COMMIT_MAX = 75        # after commit, a silent new runner is assumed live
+          LAST_CALL = 300        # below this many seconds left, partial readiness beats an outage
+
+          STAND_DOWN, FAILED = 3, 4
+
+
+          def log(m):
+              print(f"[HANDOFF] {m}", flush=True)
+
+
+          def run(cmd, timeout=120, inp=None):
+              try:
+                  r = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+                  return r.returncode, r.stdout, r.stderr
+              except subprocess.TimeoutExpired:
+                  return 124, "", "timeout"
+
+
+          def out(cmd, timeout=60):
+              return run(cmd, timeout)[1].strip()
+
+
+          def save(path, obj):
+              tmp = path + ".tmp"
+              with open(tmp, "w") as f:
+                  json.dump(obj, f)
+              os.chmod(tmp, 0o600 if path.startswith(ROOT) else 0o644)
+              os.replace(tmp, path)
+
+
+          def load(path, default=None):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return default
+
+
+          def derive_key(token):
+              """The dispatch input is only a public nonce; the real key needs CF_TUNNEL_TOKEN, which both runners hold."""
+              if not token.startswith("v2-"):
+                  return token
+              return hmac.new(os.environ["CF_TUNNEL_TOKEN"].encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+          # ---------------------------------------------------------------- docker helpers
+          def containers(all_=False):
+              ids = out(["docker", "ps", "-q"] + (["-a"] if all_ else [])).split()
+              if not ids:
+                  return []
+              try:
+                  items = json.loads(run(["docker", "inspect"] + ids)[1] or "[]")
+              except ValueError:
+                  items = []
+              res = []
+              for c in items:
+                  lb = c["Config"].get("Labels") or {}
+                  svc = lb.get("com.docker.swarm.service.name", "")
+                  name = c["Name"].lstrip("/")
+                  image = c["Config"].get("Image", "")
+                  res.append({
+                      "id": c["Id"], "name": name, "image": image, "service": svc,
+                      "project": lb.get("com.docker.compose.project", ""), "labels": lb, "state": c["State"],
+                      "infra": (svc or name) in CFG["infra"] or "coolify-helper" in image,
+                      "db": bool(DB_RE.search(image) or DB_RE.search(svc or name)) and not re.search("exporter|admin", image),
+                      "health": (c["State"].get("Health") or {}).get("Status", ""),
+                      "src": sorted({m["Source"] for m in c.get("Mounts", []) if m.get("RW", True) and m.get("Source", "").startswith((VOLROOT + "/", ROOT + "/"))}),
+                  })
+              return res
+
+
+          def api(method, path, body=None):
+              class C(http.client.HTTPConnection):
+                  def connect(self):
+                      self.sock = socket.socket(socket.AF_UNIX)
+                      self.sock.settimeout(60)
+                      self.sock.connect("/var/run/docker.sock")
+              c = C("localhost")
+              c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+              r = c.getresponse()
+              data = r.read()
+              try:
+                  return r.status, json.loads(data or b"null")
+              except ValueError:
+                  return r.status, data.decode(errors="replace")
+
+
+          def fingerprint():
+              return sorted(f"{c['name']}|{c['image']}" for c in containers() if not c["infra"])
+
+
+          # ---------------------------------------------------------------- OLD runner: snapshot side
+          def export_engine():
+              """Swarm services and compose projects are engine state, not files, so record how to recreate them."""
+              data = {"services": [], "compose": []}
+              code, svcs = api("GET", "/services")
+              if code == 200:
+                  nets = {n["Id"]: n["Name"] for n in api("GET", "/networks")[1]}
+                  for s in svcs:
+                      spec = s["Spec"]
+                      if spec["Name"] in CFG["infra"]:
+                          continue
+                      for holder in (spec.get("TaskTemplate", {}), spec):
+                          for n in holder.get("Networks") or []:
+                              n["Target"] = nets.get(n["Target"], n["Target"])
+                      data["services"].append(spec)
+              seen = {}
+              for c in containers():
+                  lb = c["labels"]
+                  if c["infra"] or not c["project"] or c["project"] in seen:
+                      continue
+                  seen[c["project"]] = {"project": c["project"], "dir": lb.get("com.docker.compose.project.working_dir", ""),
+                                        "files": [f for f in lb.get("com.docker.compose.project.config_files", "").split(",") if f],
+                                        "env": [f for f in lb.get("com.docker.compose.project.environment_file", "").split(",") if f]}
+              data["compose"] = list(seen.values())
+              data["services"].sort(key=lambda s: s["Name"])
+              data["compose"].sort(key=lambda s: s["project"])
+              if data != load(SPECS):
+                  save(SPECS, data)
+              return data
+
+
+          def probe(host, port=80):
+              """HTTP status an app gives through the local proxy. Follows the http->https redirect locally."""
+              def one(tls):
+                  if tls:
+                      ctx = ssl._create_unverified_context()
+                      c = http.client.HTTPSConnection("127.0.0.1", 443, timeout=6, context=ctx)
+                      c.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443), 6), server_hostname=host)
+                  else:
+                      c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+                  c.request("GET", "/", headers={"Host": host, "User-Agent": "handoff-probe", "X-Forwarded-Proto": "https"})
+                  r = c.getresponse()
+                  return r.status, r.getheader("Location") or ""
+              try:
+                  code, loc = one(False)
+                  if code in (301, 302, 307, 308) and loc.startswith(f"https://{host}"):
+                      try:
+                          code = one(True)[0]
+                      except OSError:
+                          pass
+                  return code
+              except (OSError, http.client.HTTPException):
+                  return 0
+
+
+          def panel_ok():
+              try:
+                  c = http.client.HTTPConnection("127.0.0.1", CFG["panel"], timeout=5)
+                  c.request("GET", "/")
+                  return c.getresponse().status < 500
+              except (OSError, http.client.HTTPException):
+                  return False
+
+
+          def app_hosts():
+              try:
+                  with open(f"{CTL}/app_map.txt") as f:
+                      return [l.split("\t")[0].strip() for l in f if l.strip()]
+              except OSError:
+                  return []
+
+
+          BAD = (0, 404, 500, 502, 503, 504)
+
+
+          def tar_paths(dest, paths, extra=(), level="-1"):
+              """Exact copy of paths. tar exit 1 only means 'a file changed while reading'."""
+              lst = dest + ".lst"
+              with open(lst, "w") as f:
+                  f.write("\0".join(p.lstrip("/") for p in paths) + "\0")
+              r = subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", f"zstd -T0 {level}", *extra, "-C", "/", "-cpf", dest,
+                                  "--null", "-T", lst], capture_output=True, text=True)
+              os.unlink(lst)
+              if r.returncode > 1:
+                  raise RuntimeError(f"tar failed: {r.stderr[-300:]}")
+
+
+          def paused(ids, fn):
+              """Freeze containers while copying, so every database gets a crash-consistent image it can recover from."""
+              got = []
+              try:
+                  for i in ids:
+                      if run(["docker", "pause", i])[0] == 0:
+                          got.append(i)
+                  subprocess.run(["sync"])
+                  return fn()
+              finally:
+                  if got:
+                      run(["docker", "unpause"] + got)
+
+
+          def in_registry(ref):
+              return run(["docker", "manifest", "inspect", ref], timeout=20)[0] == 0
+
+
+          def prepare():
+              shutil.rmtree(STAGE, ignore_errors=True)
+              os.makedirs(STAGE, mode=0o700)
+              for f in ("p2p_ack", "p2p_fail", "p2p_draining"):
+                  if os.path.exists(f"{CTL}/{f}"):
+                      os.unlink(f"{CTL}/{f}")
+              open(MARKER, "w").close()
+              cs = containers()
+              apps = [c for c in cs if not c["infra"]]
+              engine = export_engine()
+
+              # Images built here (git deploys) exist in no registry; carry them so the new runner need not rebuild.
+              refs = sorted({s["TaskTemplate"]["ContainerSpec"]["Image"].split("@")[0] for s in engine["services"]
+                             if s["TaskTemplate"].get("ContainerSpec")} | {c["image"].split("@")[0] for c in apps})
+              refs = [r for r in refs if r and not r.startswith("sha256:")]
+              have = [r for r in refs if run(["docker", "image", "inspect", r])[0] == 0]
+              from concurrent.futures import ThreadPoolExecutor
+              with ThreadPoolExecutor(8) as ex:
+                  local = [r for r, ok in zip(have, ex.map(in_registry, have)) if not ok]
+              if local:
+                  rc, _, err = run(["docker", "save", "-o", f"{STAGE}/images.tar"] + local, timeout=600)
+                  if rc:
+                      raise RuntimeError(f"docker save failed: {err[-300:]}")
+              log(f"{len(local)} locally built/private image(s) packed")
+
+              dbs = [c for c in apps if c["db"] and c["src"]]
+              src = sorted({s for c in dbs for s in c["src"]})
+              if src:
+                  users = [c["id"] for c in apps if set(c["src"]) & set(src)]
+                  t = time.time()
+                  paused(users, lambda: tar_paths(f"{STAGE}/db.tar.zst", src))
+                  log(f"{len(src)} database volume(s) copied, paused for {time.time() - t:.1f}s")
+              with open(f"{CTL}/db_excludes.txt", "w") as f:
+                  f.write("".join(re.sub(r"([\\*?\[\]])", r"\\\1", s) + "\n" for s in src))
+
+              exp = {"containers": [], "services": [], "hosts": {}, "fingerprint": fingerprint()}
+              for c in apps:
+                  if c["project"] and not c["service"]:
+                      exp["containers"].append({"name": c["name"], "healthy": c["health"] == "healthy"})
+              for line in out(["docker", "service", "ls", "--format", "{{.Name}} {{.Replicas}}"]).splitlines():
+                  n, rep = line.split()[:2]
+                  if n not in CFG["infra"] and not rep.startswith("0/"):
+                      exp["services"].append(n)
+              for h in app_hosts():
+                  code = probe(h)
+                  if code not in (0, 502, 503, 504):
+                      exp["hosts"][h] = code
+                  else:
+                      log(f"{h} is already down here (HTTP {code}); it will not block the handoff")
+              save(f"{STAGE}/expected.json", exp)
+              save(EXPECTED, exp)
+              log(f"new runner must bring up {len(exp['containers'])} container(s), {len(exp['services'])} service(s), {len(exp['hosts'])} URL(s)")
+
+
+          def busy():
+              if PLATFORM == "dokploy":
+                  cid = out(["docker", "ps", "-q", "--filter", "name=dokploy-postgres"]).split()
+                  cmd = ["docker", "exec", cid[0] if cid else "none", "psql", "-U", "dokploy", "-d", "dokploy", "-tAc",
+                         "SELECT count(*) FROM deployment WHERE status='running'"]
+              else:
+                  cmd = ["docker", "exec", "coolify-db", "sh", "-c", 'psql -U "${POSTGRES_USER:-coolify}" -d "${POSTGRES_DB:-coolify}" -tAc '
+                         "\"SELECT count(*) FROM application_deployment_queues WHERE status IN ('queued','in_progress')\""]
+              n = out(cmd, 15)
+              return n.isdigit() and int(n) > 0
+
+
+          # ---------------------------------------------------------------- OLD runner: control server
+          GATE_LOC = """
+                        location = /_handoff_gate {
+                          internal;
+                          proxy_pass http://127.0.0.1:9992/gate;
+                          proxy_pass_request_body off;
+                          proxy_set_header Content-Length "";
+                          proxy_set_header X-Gate-Method $request_method;
+                          proxy_read_timeout 100s;
+                        }
+                        location @handoff_forward {
+                          resolver 1.1.1.1 8.8.8.8 ipv6=off valid=10s;
+                          proxy_pass https://$host;
+                          proxy_http_version 1.1;
+                          proxy_ssl_server_name on;
+                          proxy_ssl_name $host;
+                          proxy_read_timeout 100s;
+                          proxy_set_header Host $host;
+                          proxy_set_header Connection "";
+                          proxy_set_header X-Handoff-Hop 1;
+                          proxy_set_header CDN-Loop "";
+                          proxy_set_header CF-Connecting-IP "";
+                          proxy_set_header CF-Ray "";
+                          proxy_set_header CF-Visitor "";
+                          proxy_set_header CF-IPCountry "";
+                          proxy_set_header CF-Warp-Tag-Id "";
+                          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                        }"""
+          NGX = f"{CTL}/nginx.conf"
+
+
+          def ngx_write(txt):
+              prev = open(NGX).read()
+              with open(NGX, "w") as f:      # in place: the file is bind-mounted
+                  f.write(txt)
+              if run(["docker", "exec", "cf-auto-proxy", "nginx", "-t"])[0] != 0:
+                  with open(NGX, "w") as f:
+                      f.write(prev)
+                  return False
+              return run(["docker", "exec", "cf-auto-proxy", "nginx", "-s", "reload"])[0] == 0
+
+
+          def ngx_control(txt, base):
+              loc = f"\n              location {base}/ {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}"
+              return re.sub(r"(?m)^(\s*server\s*\{)", lambda m: m.group(1) + loc, txt)
+
+
+          def ngx_gated(txt):
+              txt = re.sub(r"(?m)^(\s*)(proxy_pass http://127\.0\.0\.1:(?:80|8000|6001|6002);)",
+                           r"\1auth_request /_handoff_gate;\n\1error_page 401 = @handoff_forward;\n\1\2", txt)
+              return re.sub(r"(?m)^(\s*server\s*\{)", lambda m: m.group(1) + GATE_LOC, txt)
+
+
+          class Old:
+              def __init__(self, nonce, snap, deadline):
+                  self.key, self.base = derive_key(nonce), f"/_p2p_handoff_{nonce}"
+                  self.snap, self.deadline = snap, deadline
+                  self.state, self.reason, self.stage = "serving", "", ""
+                  self.gate, self.pending = "open", 0           # open | hold | forward
+                  self.cv = threading.Condition()
+                  self.hold_t = self.commit_t = 0
+                  self.exp = load(EXPECTED, {})
+                  self.plain = open(NGX).read()
+                  if not ngx_write(ngx_control(self.plain, self.base)):
+                      log("nginx rejected the control route")
+                  self.write()
+
+              def info(self):
+                  return {"state": self.state, "reason": self.reason, "remaining": int(self.deadline - time.time())}
+
+              def write(self):
+                  save(f"{CTL}/handoff_state.json", self.info())
+
+              def fail(self, why, state="failed"):
+                  with self.cv:
+                      if self.state in ("failed", "aborted", "done", "draining"):
+                          return
+                      self.state, self.reason, self.gate = state, why, "open"
+                      self.cv.notify_all()
+                  log(f"attempt ended: {why}. Still serving from this runner, nothing dropped.")
+                  self.write()
+                  open(f"{CTL}/p2p_fail", "w").close()
+
+              def start_final(self):
+                  with self.cv:
+                      if self.state != "serving":
+                          return
+                      self.state = "syncing"
+                  self.write()
+                  threading.Thread(target=self._final, daemon=True).start()
+
+              def _final(self):
+                  try:
+                      if fingerprint() != self.exp.get("fingerprint"):
+                          return self.fail("apps were deployed or changed during the handoff; a fresh snapshot is needed")
+                      with self.cv:
+                          self.gate, self.hold_t = "hold", time.time()
+                      if not ngx_write(ngx_gated(ngx_control(self.plain, self.base))):
+                          return self.fail("nginx rejected the write-hold config")
+                      log("holding new writes (POST/PUT/PATCH/DELETE); reads keep flowing")
+                      time.sleep(2)
+                      self.bundle()
+                      with self.cv:
+                          if self.state == "syncing":
+                              self.state = "synced"
+                      self.write()
+                  except Exception as e:
+                      self.fail(f"final sync error: {e}")
+
+              def bundle(self):
+                  apps = [c for c in containers() if not c["infra"]]
+                  users = {}
+                  for c in apps:
+                      for s in c["src"]:
+                          users.setdefault(s, []).append(c)
+                  full, incr = [], []
+                  for s, cs in users.items():
+                      ch = [p for p in run(["find", s, "-cnewer", MARKER, "-print0"], 60)[1].split("\0") if p]
+                      if any(c["db"] for c in cs):
+                          full.append(s)
+                      elif not ch:
+                          continue
+                      elif all("/wp-content/" in p + "/" for p in ch):
+                          incr += [p for p in ch if "/wp-content/cache/" not in p]
+                      else:
+                          full.append(s)
+                  full.sort()
+                  d = f"{CTL}/final"
+                  shutil.rmtree(d, ignore_errors=True)
+                  os.makedirs(d, mode=0o700)
+                  ids = sorted({c["id"] for s in full for c in users[s]})
+                  t = time.time()
+
+                  def copy():
+                      if full:
+                          tar_paths(f"{d}/full.tar.zst", full)
+                      if incr:
+                          tar_paths(f"{d}/incr.tar.zst", incr, ["--no-recursion"])
+                  paused(ids, copy)
+                  save(f"{d}/meta.json", {"full": full, "incr": len(incr)})
+                  if subprocess.run(["tar", "-C", d, "-cf", f"{CTL}/final.tar", "."]).returncode:
+                      raise RuntimeError("could not pack the final bundle")
+                  shutil.rmtree(d)
+                  log(f"final sync ready in {time.time() - t:.1f}s: {len(full)} full volume(s), {len(incr)} changed file(s), {os.path.getsize(CTL + '/final.tar'):,} bytes")
+
+              def commit(self):
+                  with self.cv:
+                      if self.state == "synced":
+                          self.state, self.commit_t = "committed", time.time()
+                      ok = self.state == "committed"
+                  self.write()
+                  return ok
+
+              def ack(self):
+                  with self.cv:
+                      if self.state != "committed":
+                          return self.state in ("draining", "done")
+                      self.state = "draining"
+                  self.write()
+                  open(f"{CTL}/p2p_draining", "w").close()      # tells the watchdog not to restart cloudflared
+                  threading.Thread(target=self._drain, daemon=True).start()
+                  return True
+
+              def _drain(self):
+                  log("new runner is on the tunnel; draining this one")
+                  try:
+                      pid = int(open(f"{CTL}/cloudflared.pid").read())
+                      os.kill(pid, signal.SIGTERM)              # leaves the edge at once, finishes in-flight requests
+                  except (OSError, ValueError):
+                      pid = 0
+                  time.sleep(2)
+                  with self.cv:
+                      self.gate = "forward"
+                      self.cv.notify_all()
+                      log(f"forwarding {self.pending} held write(s) to the new runner")
+                  end = time.time() + 40
+                  while time.time() < end and pid:
+                      try:
+                          os.kill(pid, 0)
+                          if open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z":
+                              break
+                      except OSError:
+                          break
+                      time.sleep(0.5)
+                  self.state = "done"
+                  self.write()
+                  open(f"{CTL}/p2p_ack", "w").close()
+
+              def tick(self):
+                  while True:
+                      time.sleep(1)
+                      now = time.time()
+                      if self.state in ("syncing", "synced") and self.hold_t and now - self.hold_t > HOLD_MAX:
+                          self.fail(f"final sync took over {HOLD_MAX}s")
+                      elif self.state == "committed" and now - self.commit_t > COMMIT_MAX:
+                          self.ack()
+
+              def gate_wait(self, method):
+                  if method in ("GET", "HEAD", "OPTIONS"):
+                      return 200
+                  with self.cv:
+                      self.pending += 1
+                      self.cv.wait_for(lambda: self.gate != "hold", REQ_HOLD_MAX)
+                      self.pending -= 1
+                      return {"open": 200, "forward": 401}.get(self.gate, 500)
+
+
+          def server(nonce, snap, deadline):
+              old = Old(nonce, snap, float(deadline))
+
+              class H(http.server.BaseHTTPRequestHandler):
+                  def log_message(self, *a):
+                      pass
+
+                  def rep(self, code, body=b"", ctype="application/json"):
+                      if isinstance(body, dict):
+                          body = json.dumps(body).encode()
+                      self.send_response(code)
+                      self.send_header("Content-Type", ctype)
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+
+                  def authed(self):
+                      return hmac.compare_digest(self.headers.get("X-Handoff-Token", ""), old.key)
+
+                  def file(self, path):
+                      with open(path, "rb") as f:
+                          self.send_response(200)
+                          self.send_header("Content-Type", "application/octet-stream")
+                          self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                          self.end_headers()
+                          shutil.copyfileobj(f, self.wfile, 4 << 20)
+
+                  def foreign(self):
+                      rid = self.headers.get("X-Handoff-Run", "")
+                      with old.cv:
+                          if rid and not getattr(old, "owner", ""):
+                              old.owner = rid
+                          return bool(rid) and rid != old.owner
+
+                  def refuse(self):
+                      self.rep(409, dict(old.info(), handoff=1, state="failed", reason="another run already handles this handoff"))
+
+                  def do_GET(self):
+                      if not self.authed():
+                          return self.rep(403)
+                      if self.foreign():
+                          return self.refuse()
+                      p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
+                      if p == "/health":
+                          return self.rep(200, b"handoff-ok", "text/plain")
+                      if p == "/state":
+                          st = self.headers.get("X-Handoff-Stage", "")
+                          if st and st != old.stage:
+                              old.stage = st
+                              log(f"new runner: {st}")
+                          return self.rep(200, dict(old.info(), handoff=1))
+                      if p == "/snapshot.tar.zst" and os.path.exists(old.snap):
+                          return self.file(old.snap)
+                      if p == "/final.tar" and old.state == "synced":
+                          return self.file(f"{CTL}/final.tar")
+                      self.rep(404)
+
+                  def do_POST(self):
+                      self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                      if not self.authed():
+                          return self.rep(403)
+                      if self.foreign():
+                          return self.refuse()
+                      p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
+                      if p == "/final":
+                          old.start_final()
+                      elif p == "/golive":
+                          if not old.commit():
+                              return self.rep(409, dict(old.info(), handoff=1))
+                      elif p == "/ack":
+                          if not old.ack():
+                              return self.rep(409, dict(old.info(), handoff=1))
+                      elif p == "/fail":
+                          old.fail("new runner gave up: " + self.headers.get("X-Handoff-Stage", "unknown"))
+                      else:
+                          return self.rep(404)
+                      self.rep(200, dict(old.info(), handoff=1))
+
+              class G(H):
+                  def do_GET(self):
+                      if self.path == "/abort":
+                          old.fail("this runner is out of time", "aborted") if old.state != "committed" else None
+                          return self.rep(200, old.info())
+                      self.rep(old.gate_wait(self.headers.get("X-Gate-Method", "GET")))
+                  do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+
+              class S(http.server.ThreadingHTTPServer):
+                  daemon_threads, request_queue_size = True, 512
+              threading.Thread(target=old.tick, daemon=True).start()
+              threading.Thread(target=S(("127.0.0.1", 9992), G).serve_forever, daemon=True).start()
+              log("control server ready")
+              S(("127.0.0.1", 9991), H).serve_forever()
+
+
+          # ---------------------------------------------------------------- NEW runner
+          def call(method, path, stage="", timeout=20):
+              """Returns the old runner's JSON, or None when it could not be reached. A foreign answer counts as unreachable."""
+              p = load(PENDING)
+              req = urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}{path}", method=method, data=b"" if method == "POST" else None,
+                                           headers={"X-Handoff-Token": derive_key(p["token"]), "X-Handoff-Stage": stage[:200].encode("ascii", "replace").decode(),
+                                                    "X-Handoff-Run": os.environ.get("GITHUB_RUN_ID", ""),
+                                                    "User-Agent": "curl/8.5.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      d = json.loads(r.read())
+              except urllib.error.HTTPError as e:
+                  try:
+                      d = json.loads(e.read())
+                  except ValueError:
+                      return None
+              except (OSError, ValueError, http.client.HTTPException):
+                  return None
+              return d if isinstance(d, dict) and d.get("handoff") else None
+
+
+          def others():
+              """Other unfinished runs of this workflow as (older, newer), by start time. None when GitHub cannot be asked."""
+              me = int(os.environ["GITHUB_RUN_ID"])
+              base = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              wf = re.search(r"/([^/@]+)@", os.environ["GITHUB_WORKFLOW_REF"]).group(1)
+
+              def get(url):
+                  req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ.get('ACTIONS_TOKEN', '')}", "User-Agent": "handoff"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return json.loads(r.read())
+              err = None
+              for n in range(3):
+                  try:
+                      mine = get(f"{base}/runs/{me}")
+                      key = (mine.get("run_started_at") or "", me)
+                      runs = [x for x in get(f"{base}/workflows/{wf}/runs?per_page=50")["workflow_runs"] if x["id"] != me and x["status"] != "completed"]
+                      old = [x["id"] for x in runs if (x.get("run_started_at") or "", x["id"]) < key]
+                      return old, [x["id"] for x in runs if x["id"] not in old]
+                  except Exception as e:
+                      err = e
+                      time.sleep(2 * n + 1)
+              log(f"could not list runs ({err})")
+              return None
+
+
+          def newer_run():
+              o = others()
+              return bool(o and o[1])
+
+
+          def single():
+              """A session started without a handoff may only go on when no earlier session is alive."""
+              end = time.time() + 180
+              while True:
+                  o = others()
+                  if not o or not o[0]:
+                      return 0
+                  if time.time() > end:
+                      log("another session is already running: " + ", ".join(f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{i}" for i in o[0]))
+                      return stand_down("only one session may be live; cancel the other one first if you want a fresh start")
+                  time.sleep(10)
+
+
+          def may_dispatch():
+              """Last step of the old runner: 0 = start a new session, 4 = a newer one has already taken over."""
+              end = time.time() + 120
+              while newer_run():
+                  if time.time() > end:
+                      return 4
+                  time.sleep(10)
+              return 0
+
+
+          def dup():
+              """0 when a second session is alive next to this one."""
+              o = others()
+              if not o or not (o[0] or o[1]):
+                  return 1
+              print(", ".join(str(i) for i in o[0] + o[1]))
+              return 0
+
+
+          def public_up():
+              """Does the old runner still answer on the public address? None = unknown."""
+              url = os.environ.get("PANEL_URL", "")
+              if not url.startswith("https://"):
+                  return None
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10):
+                      return True
+              except urllib.error.HTTPError as e:
+                  return e.code < 500
+              except OSError:
+                  return False
+
+
+          def stand_down(why):
+              log(f"standing down: {why}. The old runner stays in charge.")
+              open(f"{CTL}/standdown", "w").close()
+              return STAND_DOWN
+
+
+          def old_gone(mode=""):
+              """No answer on the control channel. That alone does not prove the old runner is dead, so check before taking over."""
+              log("no answer from the old runner; checking whether it is still alive")
+              end, down = time.time() + 240, 0
+              while True:
+                  o = others()
+                  if o and o[1]:
+                      return stand_down("a newer run is already active")
+                  r = call("POST", "/golive", "going live", 8) if mode == "golive" else call("GET", "/state", "reconnected")
+                  if r:
+                      if r["state"] in ("committed", "draining", "done"):
+                          return 0
+                      if r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if mode == "check":
+                          return 1
+                      if mode != "golive":
+                          call("POST", "/fail", "lost contact during " + (mode or "transfer"))
+                          return stand_down("lost contact with the old runner")
+                  if o and not o[0]:
+                      break                       # GitHub says it has ended
+                  up = public_up()
+                  down = down + 1 if up is False else 0
+                  if down >= 4:
+                      break                       # nobody serves the public address any more
+                  if time.time() > end:
+                      if o or up:
+                          return stand_down("the old runner is still alive but cannot be reached")
+                      break
+                  time.sleep(8)
+              log("old runner is gone and no newer run exists; going live with the data already copied")
+              os.unlink(PENDING)
+              return 0
+
+
+          def no_snapshot():
+              """Direct transfer failed. If the old runner is alive let it retry instead of restoring older data."""
+              for _ in range(4):
+                  if call("POST", "/fail", "snapshot transfer failed"):
+                      return stand_down("snapshot transfer failed")
+                  time.sleep(5)
+              return old_gone()
+
+
+          def unpack_db():
+              f = f"{STAGE}/db.tar.zst"
+              if os.path.exists(f):
+                  subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-xpf", f, "-C", "/"], check=True)
+                  os.unlink(f)
+                  log("consistent database volumes unpacked")
+              if os.path.exists(f"{STAGE}/expected.json"):
+                  shutil.copy(f"{STAGE}/expected.json", EXPECTED)
+
+
+          def restore_engine():
+              if os.path.exists(f"{STAGE}/images.tar"):
+                  rc, _, err = run(["docker", "load", "-i", f"{STAGE}/images.tar"], 600)
+                  log("locally built images loaded" if rc == 0 else f"[WARN] docker load failed: {err[-200:]}")
+              shutil.rmtree(STAGE, ignore_errors=True)
+              if PLATFORM != "dokploy":
+                  return
+              data = load(SPECS, {"services": [], "compose": []})
+              have = set(out(["docker", "service", "ls", "--format", "{{.Name}}"]).split())
+              for spec in data["services"]:
+                  name = spec["Name"]
+                  if name in have:
+                      continue
+                  cs = spec.get("TaskTemplate", {}).get("ContainerSpec", {})
+                  if cs.get("Secrets") or cs.get("Configs"):
+                      log(f"[WARN] {name} uses Swarm secrets/configs, which cannot be copied; redeploy it from the panel")
+                      continue
+                  for n in (spec["TaskTemplate"].get("Networks") or []) + (spec.get("Networks") or []):
+                      if run(["docker", "network", "inspect", n["Target"]])[0]:
+                          run(["docker", "network", "create", "-d", "overlay", "--attachable", n["Target"]])
+                      n["Target"] = out(["docker", "network", "inspect", "-f", "{{.Id}}", n["Target"]])
+                  code, r = api("POST", "/services/create", spec)
+                  log(f"service {name} started" if code in (200, 201) else f"[WARN] service {name}: {r}")
+
+              jobs, dirs = [], set()
+              for p in data["compose"]:
+                  if p["files"] and all(os.path.exists(f) for f in p["files"]):
+                      cmd = ["docker", "compose", "-p", p["project"], "--project-directory", p["dir"]]
+                      for f in p["files"]:
+                          cmd += ["-f", f]
+                      for f in p["env"]:
+                          cmd += ["--env-file", f] if os.path.exists(f) else []
+                      jobs.append((p["project"], cmd, p["dir"]))
+                      dirs |= {p["dir"]} | {os.path.dirname(f) for f in p["files"]}
+              if not data["compose"]:          # backups made before engine export existed
+                  for f in out(["find", f"{ROOT}/compose", "-maxdepth", "4", "-name", "docker-compose.yml"]).splitlines():
+                      d = os.path.dirname(f)
+                      jobs.append((os.path.basename(os.path.dirname(d)), ["docker", "compose", "-p", os.path.basename(os.path.dirname(d))], d))
+              for name, cmd, d in jobs:
+                  with open(f"/tmp/compose_restore_{name}.log", "w") as lf:
+                      subprocess.Popen(cmd + ["up", "-d"], cwd=d, stdout=lf, stderr=lf, start_new_session=True)
+                  log(f"compose stack {name} starting")
+
+
+          def not_ready():
+              exp = load(EXPECTED, {})
+              miss = [] if panel_ok() else ["panel"]
+              by = {c["name"]: c for c in containers()}
+              for e in exp.get("containers", []):
+                  c = by.get(e["name"])
+                  if not c or not c["state"].get("Running") or c["state"].get("Restarting") or c["state"].get("Paused"):
+                      miss.append(e["name"])
+                  elif c["health"] == "starting" or (e["healthy"] and c["health"] != "healthy"):
+                      miss.append(f"{e['name']} (health {c['health'] or 'none'})")
+              reps = dict(l.split()[:2] for l in out(["docker", "service", "ls", "--format", "{{.Name}} {{.Replicas}}"]).splitlines() if len(l.split()) > 1)
+              for s in exp.get("services", []):
+                  a, _, b = reps.get(s, "0/1").partition("/")
+                  if a != b:
+                      miss.append(f"service {s} {a}/{b}")
+              for h, was in exp.get("hosts", {}).items():
+                  code = probe(h)
+                  if code in BAD and code != was:
+                      miss.append(f"{h} (HTTP {code})")
+              return miss
+
+
+          def check():
+              """0 ready, 1 wait, 3 stand down. Needs three clean passes in a row."""
+              st = load(f"{CTL}/check.json", {"ok": 0, "last": "", "seen": time.time(), "t0": time.time()})
+              legacy = not load(PENDING)["token"].startswith("v2-")
+              miss = not_ready()
+              msg = "all apps ready" if not miss else f"waiting for {len(miss)}: " + ", ".join(miss[:6])
+              if msg != st["last"]:
+                  log(msg)
+              st["ok"], st["last"] = (0 if miss else st["ok"] + 1), msg
+              if legacy:
+                  save(f"{CTL}/check.json", st)
+                  return 0 if st["ok"] >= 3 or time.time() - st["t0"] > 90 else 1
+              r = call("GET", "/state", msg)
+              now = time.time()
+              if r:
+                  st["seen"] = now
+                  if r["state"] in ("failed", "aborted"):
+                      return stand_down(r["reason"])
+              elif now - st["seen"] > 90:
+                  rc = old_gone("check")
+                  if rc == 1:
+                      st["seen"] = time.time()
+                      save(f"{CTL}/check.json", st)
+                  return rc
+              save(f"{CTL}/check.json", st)
+              if r and r["remaining"] < LAST_CALL and "panel" not in miss:
+                  log("old runner is nearly out of time; going live with what is ready")
+                  return 0
+              return 0 if st["ok"] >= 3 and r else 1
+
+
+          def final():
+              if not load(PENDING)["token"].startswith("v2-"):
+                  return 0
+              t0, r = time.time(), None
+              call("POST", "/final", "requesting final sync")
+              while time.time() - t0 < HOLD_MAX + 20:
+                  r = call("GET", "/state", "final sync")
+                  if r and r["state"] in ("failed", "aborted"):
+                      return stand_down(r["reason"])
+                  if r and r["state"] == "serving":
+                      call("POST", "/final", "requesting final sync")
+                  if r and r["state"] == "synced":
+                      break
+                  time.sleep(0.7)
+              else:
+                  return stand_down("final sync did not finish") if r else old_gone("final sync")
+              try:
+                  p, d = load(PENDING), f"{CTL}/final_in"
+                  shutil.rmtree(d, ignore_errors=True)
+                  os.makedirs(d, mode=0o700)
+                  rc = subprocess.run(["curl", "-fsS", "--retry", "3", "--retry-all-errors", "--max-time", "120", "-K", "-", "-o", f"{d}/f.tar",
+                                       f"{p['url']}/_p2p_handoff_{p['token']}/final.tar"],
+                                      input=f'header = "X-Handoff-Token: {derive_key(p["token"])}"\n', text=True).returncode
+                  if rc or subprocess.run(["tar", "-C", d, "-xf", f"{d}/f.tar"]).returncode:
+                      raise RuntimeError("final bundle download failed")
+                  apply_bundle(d)
+                  shutil.rmtree(d)
+                  ok = 0
+                  while ok < 2:
+                      miss = not_ready()
+                      ok = 0 if miss else ok + 1
+                      r = call("GET", "/state", "restarted with final data" + (": " + ", ".join(miss[:4]) if miss else ""))
+                      if r and r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if r and r["remaining"] < LAST_CALL - 120 and "panel" not in miss:
+                          break
+                      if time.time() - t0 > HOLD_MAX + 20:
+                          raise RuntimeError("apps did not come back after the final sync: " + ", ".join(miss[:4]))
+                      time.sleep(1)
+                  log(f"final data applied and verified in {time.time() - t0:.0f}s")
+                  return 0
+              except Exception as e:
+                  call("POST", "/fail", str(e))
+                  return stand_down(str(e))
+
+
+          def apply_bundle(d):
+              meta = load(f"{d}/meta.json")
+              full = set(meta["full"])
+              for s in full:                      # guard: this wipes directories
+                  if not s.startswith((VOLROOT + "/", ROOT + "/")) or ".." in s:
+                      raise RuntimeError(f"refusing path {s}")
+              x = ["--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-C", "/", "-xpf"]
+              hit = [c for c in containers(True) if not c["infra"] and set(c["src"]) & full]
+              live = [c for c in hit if c["state"].get("Running")]
+              for c in live:                      # frozen containers can neither write nor flush over the new data
+                  if run(["docker", "pause", c["id"]])[0]:
+                      run(["docker", "kill", c["id"]])
+              if full:
+                  for s in full:
+                      if os.path.isdir(s):
+                          subprocess.run(["find", s, "-mindepth", "1", "-delete"], check=True)
+                  subprocess.run(["tar", *x, f"{d}/full.tar.zst"], check=True)
+              if meta["incr"]:
+                  subprocess.run(["tar", *x, f"{d}/incr.tar.zst"], check=True)
+              if live:
+                  run(["docker", "kill"] + [c["id"] for c in live])
+              plain = [c for c in live if not c["service"]]       # Swarm replaces its own tasks
+              dbs = [c["id"] for c in plain if c["db"]]
+              if dbs:
+                  run(["docker", "start"] + dbs)
+                  end = time.time() + 25
+                  while time.time() < end and any(c["health"] == "starting" for c in containers() if c["id"] in dbs):
+                      time.sleep(0.5)
+              rest = [c["id"] for c in plain if not c["db"]]
+              if rest:
+                  run(["docker", "start"] + rest)
+              log(f"{len(full)} volume(s) replaced, {meta['incr']} file(s) updated, {len(live)} container(s) restarted")
+
+
+          def golive():
+              if not os.path.exists(PENDING):
+                  return 0
+              if not load(PENDING)["token"].startswith("v2-"):
+                  try:                            # first run after upgrading from the previous workflow version
+                      p = load(PENDING)
+                      urllib.request.urlopen(urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}/ack", data=b"", method="POST",
+                                                                    headers={"X-Handoff-Token": p["token"], "User-Agent": "curl/8.5.0"}), timeout=10).read()
+                  except OSError:
+                      pass
+                  os.unlink(PENDING)
+                  return 0
+              for _ in range(10):
+                  r = call("POST", "/golive", "going live", 8)
+                  if r:
+                      return 0 if r["state"] == "committed" else stand_down(r["reason"] or r["state"])
+                  time.sleep(2)
+              return old_gone("golive")
+
+
+          def ack():
+              """Tunnel was just started here. Confirm it is registered, then release the old runner."""
+              if not os.path.exists(PENDING):
+                  return 0
+              end, up = time.time() + 50, False
+              while time.time() < end and not up:
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:20299/ready", timeout=3) as r:
+                          up = json.loads(r.read()).get("readyConnections", 0) >= 2
+                  except (OSError, ValueError):
+                      pass
+                  time.sleep(0.5)
+              if not up:
+                  try:
+                      os.kill(int(open(f"{CTL}/cloudflared.pid").read()), signal.SIGKILL)
+                  except (OSError, ValueError):
+                      pass
+                  call("POST", "/fail", "tunnel did not connect")
+                  return stand_down("tunnel did not connect")
+              time.sleep(1)
+              end = time.time() + 40
+              while time.time() < end:
+                  if call("POST", "/ack", "live", 8):
+                      log("old runner released; this runner now serves everything")
+                      break
+                  time.sleep(0.5)
+              os.unlink(PENDING)
+              return 0
+
+
+          def give_up():
+              """0 when the old runner took responsibility, 1 when nobody did."""
+              if not os.path.exists(PENDING):
+                  return 1
+              for _ in range(5):
+                  if call("POST", "/fail", "job ended early"):
+                      return 0
+                  time.sleep(3)
+              return 0 if newer_run() else 1
+
+
+          if __name__ == "__main__":
+              cmd, args = sys.argv[1], sys.argv[2:]
+              if cmd == "key":
+                  print(derive_key(args[0]))
+              elif cmd == "busy":
+                  sys.exit(0 if busy() else 1)
+              else:
+                  fn = {"prepare": prepare, "server": server, "export-engine": export_engine, "no-snapshot": no_snapshot, "unpack-db": unpack_db,
+                        "restore-engine": restore_engine, "check": check, "final": final, "golive": golive, "ack": ack, "give-up": give_up,
+                        "single": single, "may-dispatch": may_dispatch, "dup": dup}[cmd]
+                  rc = fn(*args)
+                  sys.exit(rc if isinstance(rc, int) else 0)
+          HOPYEOF
+          HKEY=""
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "${HANDOFF_URL:-}" ] && [ -n "${HANDOFF_TOKEN:-}" ] && [ -n "$CF_TUNNEL_TOKEN" ]; then
+            HKEY=$(python3 /tmp/handoff.py key "$HANDOFF_TOKEN")
+            echo "::add-mask::$HKEY"
+            python3 -c 'import json,sys; json.dump({"url": sys.argv[1].rstrip("/"), "token": sys.argv[2]}, open("/tmp/cf_router/pending.json", "w"))' "$HANDOFF_URL" "$HANDOFF_TOKEN"
+          fi
+          if [ -z "$HKEY" ]; then
+            rc=0; sudo -E python3 /tmp/handoff.py single || rc=$?
+            if [ "$rc" = "3" ]; then
+              echo "::error::Another session of this workflow is already live. This run stops so two copies never serve at once."
+              exit 1
+            fi
+          fi
+
+          if [ "$FREE_DISK" = "true" ]; then
+            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/edge_driver /usr/local/share/gecko_driver /usr/local/share/chromedriver /usr/local/share/vcpkg /usr/local/share/phantomjs* /usr/local/julia* /usr/local/.ghcup /usr/share/miniconda /opt/az /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/google-cloud-sdk /usr/share/gradle* /usr/share/apache-maven* /usr/share/ant /usr/share/sbt /usr/share/kotlinc /usr/lib/jvm /usr/lib/firefox /opt/google/chrome /opt/microsoft/msedge /home/runner/.rustup /home/runner/.cargo /usr/local/lib/heroku /var/log/journal/* && apt-get clean' >/dev/null 2>&1 &
+          fi
+          WAIT_PIDS=()
+          (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
+          WAIT_PIDS+=($!)
+          (curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && sudo dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 && rm -f /tmp/cloudflared.deb) &
+          WAIT_PIDS+=($!)
+
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
+            if [ -n "$HKEY" ]; then
+              echo "[P2P-HANDOFF] Attempting direct transfer from old runner (${HANDOFF_URL})..."
+              nohup bash -c '
+                set +e
+                HURL="$1"; HTOK="$2"; HKEY="$3"
+                OUT="/tmp/restore_parts/p2p_snapshot.tar.zst"
+                P2P_OK=0
+                for _ in $(seq 1 20); do
+                  if curl -fsS --max-time 5 -H "X-Handoff-Token: ${HKEY}" "${HURL}/_p2p_handoff_${HTOK}/health" >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 2
+                done
+                if curl -fsSL --retry 2 --retry-delay 2 --max-time 900 -H "X-Handoff-Token: ${HKEY}" -o "${OUT}.part" "${HURL}/_p2p_handoff_${HTOK}/snapshot.tar.zst" && [ -s "${OUT}.part" ] && zstd -t -q "${OUT}.part" 2>/dev/null; then
+                  mv "${OUT}.part" "${OUT}"
+                  echo "p2p" > /tmp/restore_parts/_fmt
+                  echo "0" > /tmp/restore_parts/dl_rc
+                  echo "[P2P-HANDOFF] Direct transfer verified successfully!"
+                  P2P_OK=1
+                else
+                  rm -f "${OUT}.part"
+                  echo "[P2P-HANDOFF] Direct transfer failed or unavailable — checking whether the old runner is still in charge..."
+                  sudo -E python3 /tmp/handoff.py no-snapshot
+                  if [ $? -eq 3 ]; then echo 3 > /tmp/restore_parts/dl_rc; exit 0; fi
+                fi
+                if [ "$P2P_OK" = "0" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
+                  python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
+                  python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts
+                  echo $? > /tmp/restore_parts/dl_rc
+                elif [ "$P2P_OK" = "0" ]; then
+                  echo "1" > /tmp/restore_parts/dl_rc
+                fi
+              ' _ "$HANDOFF_URL" "$HANDOFF_TOKEN" "$HKEY" >/tmp/restore_parts/dl.log 2>&1 &
+            elif [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
+              python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
+              nohup bash -c 'set +e; python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
+            fi
+          fi
+          wait "${WAIT_PIDS[@]}"
+          echo "Parallel pre-setup completed in $(($(date +%s) - t0))s."
+
+      - name: Restore Full Dokploy Engine OR Fresh Install
+        env:
+          DOKPLOY_VER: ${{ inputs.dokploy_version }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+          ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          ho() { sudo -E python3 /tmp/handoff.py "$@"; }
+          t0=$(date +%s)
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "ERROR: CF_TUNNEL_TOKEN secret is missing!"
+            exit 1
+          fi
+
+          mkdir -p /tmp/cf_router
+          cat << 'EOF' > /tmp/cf_router/nginx.conf
+          events { worker_connections 1024; }
+          http {
+            server_names_hash_bucket_size 256;
+            map $http_upgrade $connection_upgrade {
+              default upgrade;
+              '' close;
+            }
+            server {
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }
+            }
+          }
+          EOF
+
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            WAIT_START=$(date +%s)
+            WAIT_MAX=300
+            if [ -f /tmp/cf_router/pending.json ]; then WAIT_MAX=900; fi
+            LAST_LOG_EPOCH=0
+            echo "[WAIT] Waiting for pre-fetch / P2P handoff status..."
+            while [ ! -f /tmp/restore_parts/_fmt ] && [ ! -f /tmp/restore_parts/dl_rc ]; do
+              NOW_W=$(date +%s)
+              EL_W=$((NOW_W - WAIT_START))
+              if [ $((NOW_W - LAST_LOG_EPOCH)) -ge 10 ]; then
+                LAST_LOG_EPOCH="$NOW_W"
+                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || true)
+                [ -z "$LAST_LINE" ] && LAST_LINE="downloading / waiting for response..."
+                echo "[WAIT ${EL_W}s] ${LAST_LINE}"
+              fi
+              if [ "$EL_W" -ge 15 ] && [ ! -f /tmp/restore_parts/dl.log ]; then
+                echo "[WAIT][WARN] No dl.log found after 15s — assuming no background download is running."
+                echo "2" > /tmp/restore_parts/dl_rc
+                break
+              fi
+              if [ "$EL_W" -ge "$WAIT_MAX" ]; then
+                echo "[WAIT][TIMEOUT] Pre-fetch did not finish in ${WAIT_MAX}s — dumping dl.log and continuing:"
+                cat /tmp/restore_parts/dl.log 2>/dev/null || true
+                echo "1" > /tmp/restore_parts/dl_rc
+                break
+              fi
+              sleep 1
+            done
+            if [ -f /tmp/restore_parts/dl.log ]; then
+              echo "--- pre-fetch log (last 10 lines) ---"
+              tail -n 10 /tmp/restore_parts/dl.log 2>/dev/null || true
+            fi
+          fi
+          if [ -f /tmp/cf_router/standdown ]; then
+            echo "[HANDOFF] Old runner keeps serving and will retry. Stopping this run without touching traffic."
+            exit 1
+          fi
+          RESTORE_READY="false"
+          if [ "$ENABLE_SYNC" = "true" ] && [ -f /tmp/restore_parts/_fmt ]; then
+            RESTORE_READY="true"
+          elif [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
+            RESTORE_READY="true"
+          fi
+          if [ "$RESTORE_READY" != "true" ] && [ -f /tmp/cf_router/pending.json ]; then
+            echo "[HANDOFF] No usable snapshot; leaving the old runner in charge."
+            exit 1
+          fi
+          if [ "$RESTORE_READY" = "true" ]; then
+            # Pre-wipe guard: ensure snapshot directory actually holds non-empty payload files
+            SNAP_FILES=$(find /tmp/restore_parts -type f ! -name '_fmt' ! -name 'dl_rc' ! -name 'dl.log' -size +0c 2>/dev/null | wc -l)
+            if [ "${SNAP_FILES:-0}" -eq 0 ]; then
+              echo "[ERROR] Snapshot payload is empty or missing — skipping restore to keep existing local data intact."
+              sudo rm -rf /tmp/restore_parts
+              RESTORE_READY="false"
+            else
+              echo "=== SNAPSHOT VERIFIED (${SNAP_FILES} payload file(s))! Restoring with rollback guard ==="
+              sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
+              sudo rm -rf /var/lib/docker/volumes.pre_restore_bak /etc/dokploy.pre_restore_bak
+              [ -d /var/lib/docker/volumes ] && sudo mv /var/lib/docker/volumes /var/lib/docker/volumes.pre_restore_bak || true
+              [ -d /etc/dokploy ] && sudo mv /etc/dokploy /etc/dokploy.pre_restore_bak || true
+              sudo mkdir -p /var/lib/docker/volumes /etc/dokploy
+              RESTORE_OK="true"
+              FMT_TYPE="$(cat /tmp/restore_parts/_fmt 2>/dev/null || true)"
+              if [ "$FMT_TYPE" = "p2p" ]; then
+                echo "[P2P-HANDOFF] Extracting direct runner-to-runner snapshot..."
+                sudo tar -I "zstd -d -T0" -xpf /tmp/restore_parts/p2p_snapshot.tar.zst -C / || RESTORE_OK="false"
+                if [ "$RESTORE_OK" = "true" ]; then ho unpack-db || RESTORE_OK="false"; fi
+                if [ "$RESTORE_OK" != "true" ] && [ -f /tmp/cf_router/pending.json ]; then
+                  echo "[HANDOFF] Snapshot could not be extracted; leaving the old runner in charge."
+                  exit 1
+                fi
+              elif [ "$FMT_TYPE" = "v4" ]; then
+                python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts || RESTORE_OK="false"
+              else
+                python3 /tmp/gh_release_sync.py feed_stream /tmp/restore_parts | sudo tar -I "zstd -d -T0" -xpf - -C / || RESTORE_OK="false"
+              fi
+              if [ "$RESTORE_OK" != "true" ] || ! sudo test -d /etc/dokploy || [ -z "$(sudo ls -A /etc/dokploy 2>/dev/null)" ]; then
+                echo "[ERROR] Snapshot restore failed or /etc/dokploy is empty — rolling back previous local data!"
+                sudo rm -rf /var/lib/docker/volumes /etc/dokploy
+                [ -d /var/lib/docker/volumes.pre_restore_bak ] && sudo mv /var/lib/docker/volumes.pre_restore_bak /var/lib/docker/volumes || true
+                [ -d /etc/dokploy.pre_restore_bak ] && sudo mv /etc/dokploy.pre_restore_bak /etc/dokploy || true
+              else
+                sudo rm -rf /var/lib/docker/volumes.pre_restore_bak /etc/dokploy.pre_restore_bak
+              fi
+              sudo rm -rf /tmp/restore_parts
+              sudo systemctl start containerd docker
+            fi
+
+            # If zero-downtime hot clone (dokploy-postgres.base.tar) exists, extract it directly into the volume BEFORE install.sh boots Postgres!
+            HOT_CLONE_OK="0"
+            if sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.base.tar; then
+              DK_PG_VOL=$(sudo find /var/lib/docker/volumes -maxdepth 1 -type d -name "*dokploy-postgres*" | head -n1 || true)
+              if [ -z "$DK_PG_VOL" ]; then
+                DK_PG_VOL="/var/lib/docker/volumes/dokploy-postgres-database"
+                sudo mkdir -p "${DK_PG_VOL}/_data"
+              fi
+              echo "[RESTORE] Applying zero-downtime hot clone (dokploy-postgres.base.tar) into ${DK_PG_VOL}/_data..."
+              sudo rm -rf "${DK_PG_VOL}/_data" && sudo mkdir -p "${DK_PG_VOL}/_data"
+              if sudo tar --numeric-owner -xf /etc/dokploy/_live_dumps/dokploy-postgres.base.tar -C "${DK_PG_VOL}/_data"; then
+                sudo chmod 700 "${DK_PG_VOL}/_data" 2>/dev/null || true
+                sudo rm -f /etc/dokploy/_live_dumps/dokploy-postgres.base.tar /etc/dokploy/_live_dumps/dokploy-postgres.sql
+                HOT_CLONE_OK="1"
+                echo "[RESTORE] Hot clone extracted OK — skipping dokploy-postgres SQL import!"
+              else
+                echo "[RESTORE][WARN] Hot clone tar extraction failed — will fall back to SQL dump!"
+              fi
+            fi
+
+            # Re-init Swarm for new runner IP while preserving all images, containers & volumes!
+            # (Start cf-auto-proxy & cloudflared ONLY after Dokploy port 3000 is ready to prevent 502!)
+            if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
+              curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            else
+              curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            fi
+
+            # Wait for dokploy-postgres to be ready FIRST before syncing secrets or restoring SQL dumps!
+            PG_CID=""
+            for _ in $(seq 1 45); do
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              if [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+
+            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume
+            if [ -n "${PG_CID:-}" ]; then
+              sudo docker exec "$PG_CID" sh -c 'PF=$(ls /run/secrets/*postgres* 2>/dev/null | head -n1); [ -n "$PF" ] && PW=$(tr -d "\r\n" < "$PF") && [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+              # Restore dokploy-postgres verified SQL dump if hot clone was not used
+              if [ "$HOT_CLONE_OK" != "1" ] && sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.sql; then
+                echo "[RESTORE] Importing dokploy-postgres SQL dump..."
+                if sudo cat /etc/dokploy/_live_dumps/dokploy-postgres.sql | timeout 60 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$PG_CID" psql -U dokploy -d dokploy >/tmp/dokploy_db_restore.log 2>&1; then
+                  UCNT=$(sudo docker exec "$PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+                  echo "[RESTORE] dokploy-postgres restored OK! (users=${UCNT})"
+                else
+                  echo "[RESTORE][WARN] dokploy-postgres psql import returned non-zero:"
+                  tail -n 10 /tmp/dokploy_db_restore.log 2>/dev/null || true
+                fi
+                sudo rm -f /etc/dokploy/_live_dumps/dokploy-postgres.sql
+              else
+                UCNT=$(sudo docker exec "$PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+                echo "[RESTORE] dokploy-postgres active (hot_clone=${HOT_CLONE_OK}, users=${UCNT})"
+              fi
+            fi
+
+            # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
+            if sudo test -d /etc/dokploy/_live_dumps && [ -n "$(sudo ls -A /etc/dokploy/_live_dumps 2>/dev/null)" ]; then
+              echo "[RESTORE] Importing app DB live dumps..."
+              for dump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
+                cname=$(basename "$dump" .sql)
+                case "$cname" in dokploy-postgres*) continue ;; esac
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 20); do
+                      timeout 5 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
+                      sleep 0.5
+                    done
+                    timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  for _ in $(seq 1 20); do
+                    timeout 5 sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
+                    sleep 0.5
+                  done
+                  timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
+                fi
+              done
+              for mdump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.mongo.archive' -size +0c 2>/dev/null); do
+                cname=$(basename "$mdump" .mongo.archive)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
+                  m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
+                  m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$m_user" ] && [ -n "$m_pass" ]; then
+                    timeout 60 sudo docker exec -i "$cid" mongorestore -u "$m_user" -p "$m_pass" --authenticationDatabase admin --archive --drop < "$mdump" >/dev/null 2>&1 || echo "[WARN] mongorestore failed for ${cname}"
+                  else
+                    timeout 60 sudo docker exec -i "$cid" mongorestore --archive --drop < "$mdump" >/dev/null 2>&1 || echo "[WARN] mongorestore failed for ${cname}"
+                  fi
+                fi
+              done
+              sudo rm -rf /etc/dokploy/_live_dumps
+            fi
+            # Built images, Swarm applications/databases and compose stacks (starts in background)
+            ho restore-engine || echo "[WARN] Some apps could not be restored automatically"
+            if [ -n "${PG_CID:-}" ]; then
+              ENV_ARGS=()
+              SECRET_UPDATED=0
+              if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
+                echo "[RESTORE] Found /etc/dokploy/_dokploy_auth_secret.env — restoring Dokploy encryption secrets..."
+                while IFS='=' read -r k v; do
+                  case "$k" in
+                    BETTER_AUTH_SECRET|ENCRYPTION_KEY)
+                      if [ -n "$v" ]; then
+                        ENV_ARGS+=(--env-add "${k}=${v}")
+                        [ "$k" = "BETTER_AUTH_SECRET" ] && ENV_ARGS+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                        [ "$k" = "ENCRYPTION_KEY" ] && ENV_ARGS+=(--env-rm "ENCRYPTION_KEY_FILE")
+                        SECRET_UPDATED=1
+                      fi
+                      ;;
+                  esac
+                done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
+              else
+                echo "[RESTORE][WARN] /etc/dokploy/_dokploy_auth_secret.env not found in snapshot — fresh secret will be used."
+              fi
+              if sudo docker service update --force "${ENV_ARGS[@]}" dokploy >/tmp/dokploy_secret_restore.log 2>&1; then
+                [ "$SECRET_UPDATED" -eq 1 ] && echo "[RESTORE] Dokploy auth secret restored and service updated successfully."
+              else
+                echo "[RESTORE][WARN] docker service update failed:"
+                tail -n 8 /tmp/dokploy_secret_restore.log || true
+              fi
+            fi
+            echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
+          elif [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null || echo 1)" != "2" ]; then
+            echo "[FATAL] Backup sync is ON but snapshot restore did not complete (rate limit / token / download failure)."
+            echo "[FATAL] Refusing fresh install so existing backup is not overwritten. Fix token/rate limit and re-run, or restore prev-1."
+            cat /tmp/restore_parts/dl.log 2>/dev/null | tail -n 20 || true
+            exit 1
+          else
+            echo "No full snapshot found — installing fresh Dokploy (version: $DOKPLOY_VER)..."
+            if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
+              curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            else
+              curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            fi
+            for i in $(seq 1 90); do
+              curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000 && break
+              sleep 1
+            done
+          fi
+
+          echo "[WAIT] Waiting for Dokploy panel on port 3000 before switching Cloudflare Tunnel..."
+          for _ in $(seq 1 45); do
+            if curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000 2>/dev/null; then
+              echo "[OK] Dokploy panel (port 3000) is live!"
+              break
+            fi
+            sleep 1
+          done
+          if ! sudo docker ps -q --filter "name=^/cf-auto-proxy$" | grep -q .; then
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null
+          fi
+          if [ -f /tmp/cf_router/pending.json ]; then
+            echo "[HANDOFF] Tunnel stays off here until every app is ready; the old runner is serving all traffic."
+          elif [ ! -f /tmp/cf_router/cloudflared.pid ] || ! kill -0 "$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null)" 2>/dev/null; then
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --grace-period 30s --metrics 127.0.0.1:20299 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          fi
+          sudo docker ps --format "table {{.Names}}\t{{.Status}}"
+
+      - name: Run Auto-Router, WordPress Patcher & Realtime Full-Engine Sync
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ROOT_DOMAIN: ${{ (inputs.domain != '' && inputs.domain != 'auto') && inputs.domain || secrets.ROOT_DOMAIN || vars.ROOT_DOMAIN || 'auto' }}
+          PANEL_SUB: ${{ inputs.panel_subdomain }}
+          DURATION_INPUT: ${{ inputs.duration_minutes }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          IN_VER: ${{ inputs.dokploy_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
+        run: |
+          ho() { sudo -E python3 /tmp/handoff.py "$@"; }
+          if { [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; } && [ -f /tmp/cf_router/pending.json ]; then
+            P_HOST=$(python3 -c 'import json; print(json.load(open("/tmp/cf_router/pending.json"))["url"].split("//")[-1].split("/")[0])')
+            case "$P_HOST" in *.trycloudflare.com) ;; *) ROOT_DOMAIN="${P_HOST#*.}" ;; esac
+          fi
+          if [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; then
+            echo "[AUTO-DOMAIN] Detecting domain from Cloudflare Tunnel..."
+            cat << 'DOMEOF' > /tmp/cf_router/detect_dom.py
+          import re, sys, time
+          panel_sub = sys.argv[1]
+          for _ in range(40):
+              try:
+                  txt = open("/tmp/cf_router/cloudflared.log", "r", errors="ignore").read()
+                  hosts = re.findall(r'\\?"hostname\\?"\s*:\s*\\?"([^"\\]+)', txt)
+                  for h in hosts:
+                      if h.startswith("*."):
+                          print(h[2:])
+                          sys.exit(0)
+                  for h in hosts:
+                      if h.startswith(panel_sub + "."):
+                          print(h[len(panel_sub) + 1:])
+                          sys.exit(0)
+                  for h in hosts:
+                      parts = h.split(".")
+                      if len(parts) >= 3:
+                          print(".".join(parts[1:]))
+                          sys.exit(0)
+              except FileNotFoundError:
+                  pass
+              time.sleep(0.5)
+          DOMEOF
+            DETECTED_DOM=$(python3 /tmp/cf_router/detect_dom.py "$PANEL_SUB" || true)
+            if [ -n "$DETECTED_DOM" ]; then
+              ROOT_DOMAIN="$DETECTED_DOM"
+              echo "[AUTO-DOMAIN] Detected root domain: $ROOT_DOMAIN"
+            else
+              echo "[WARN] Could not auto-detect domain from tunnel log; set ROOT_DOMAIN secret or domain input."
+            fi
+          fi
+          [ "$ROOT_DOMAIN" = "auto" ] || export IN_DOM="$ROOT_DOMAIN"
+          export PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
+          echo "=========================================================="
+          echo " DOKPLOY PANEL : ${PANEL_URL}"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
+          echo "=========================================================="
+
+          {
+            echo "## Permanent Dokploy & App URLs"
+            echo ""
+            echo "| Service / App | Permanent URL | Dokploy Internal Host |"
+            echo "| :--- | :--- | :--- |"
+            echo "| **Dokploy Panel** | ${PANEL_URL} | \`127.0.0.1:3000\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat << 'NTEOF' > /tmp/notify.sh
+          #!/usr/bin/env bash
+          MSG="$1"
+          [ -z "$MSG" ] && exit 0
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            curl -fsS --max-time 5 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${MSG}" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+            python3 -c 'import json,sys,urllib.request; req=urllib.request.Request(sys.argv[1], data=json.dumps({"content":sys.argv[2]}).encode(), headers={"Content-Type":"application/json","User-Agent":"Notify/1.0"}); urllib.request.urlopen(req, timeout=5)' "$DISCORD_WEBHOOK" "$MSG" >/dev/null 2>&1 || true
+          fi
+          NTEOF
+          chmod +x /tmp/notify.sh
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ "${RESTORE_VER:-latest}" = "latest" ] && [ -d /tmp/hist_parts ]; then
+            (python3 /tmp/gh_release_sync.py rotate_history /tmp/hist_parts >/dev/null 2>&1 || true) &
+          fi
+
+          /tmp/notify.sh "Online: ${PANEL_URL}" &
+
+          start_tunnel() {
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --grace-period 30s --metrics 127.0.0.1:20299 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          }
+
+          dispatch_next_session() {
+            local h_url="${1:-}" h_tok="${2:-}" wf_file payload tk
+            wf_file=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            payload=$(HANDOFF_OUT_URL="$h_url" HANDOFF_OUT_TOK="$h_tok" python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"dokploy_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true", "handoff_url": os.environ.get("HANDOFF_OUT_URL", ""), "handoff_token": os.environ.get("HANDOFF_OUT_TOK", "")}}))')
+            for tk in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$tk" ] && continue
+              local err
+              if err=$(curl -sS -w "\nHTTP:%{http_code}" --max-time 10 -X POST -H "Authorization: Bearer $tk" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$wf_file/dispatches" \
+                -d "$payload" 2>&1); then
+                local code="${err##*HTTP:}"
+                if [ "$code" = "204" ] || [ "$code" = "200" ] || [ "$code" = "201" ]; then
+                  return 0
+                fi
+                echo "[WARN] Dispatch failed (HTTP $code): ${err%HTTP:*}"
+              fi
+            done
+            return 1
+          }
+
+
+          # ---- Zero-drop handoff (old runner side) ----
+          stop_handoff() {
+            # Restore plain nginx routes first, then stop the gate they depended on
+            sudo rm -f /tmp/cf_router/p2p_active /tmp/cf_router/last_hash
+            sync_app_routes || true
+            sleep 2
+            sudo pkill -f '/tmp/handoff.py server' 2>/dev/null || true
+            [ -f /tmp/cf_router/p2p_tunnel.pid ] && kill "$(cat /tmp/cf_router/p2p_tunnel.pid)" 2>/dev/null || true
+            sudo rm -rf /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/final /tmp/cf_router/final.tar \
+              /tmp/cf_router/p2p_fail /tmp/cf_router/p2p_draining /tmp/cf_router/p2p_tunnel.pid
+          }
+
+          control_ok() {
+            local n
+            for n in $(seq 1 "$2"); do
+              [ "$(curl -fsS --max-time 5 -H "X-Handoff-Token: ${P2P_KEY}" "$1/_p2p_handoff_${P2P_TOK}/health" 2>/dev/null)" = "handoff-ok" ] && return 0
+              sleep 2
+            done
+            return 1
+          }
+
+          begin_handoff() {
+            local P2P_SNAP="/tmp/cf_router/handoff_snapshot.tar.zst" P2P_TOK P2P_KEY P2P_URL="" CORE_P2P hk rc
+            echo "[24/7-RENEW] Preparing handoff; this runner keeps serving until the next one is fully up..."
+            touch /tmp/cf_router/p2p_active
+            exec 8>/tmp/cf_router/backup.lock
+            flock -w 180 8 || true
+            sudo rm -f "$P2P_SNAP"
+            if ! ho prepare; then exec 8>&-; return 1; fi
+            sudo rm -rf /etc/dokploy/_live_dumps
+            sudo mkdir -p /etc/dokploy/_live_dumps
+            DK_PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$DK_PG_CID" ]; then
+              LIVE_UCNT=$(sudo docker exec "$DK_PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "0")
+              BASE_OK=0
+              if sudo docker exec "$DK_PG_CID" sh -c "command -v pg_basebackup >/dev/null 2>&1" 2>/dev/null; then
+                echo "[P2P-HANDOFF] Trying zero-downtime hot clone (pg_basebackup) on dokploy-postgres..."
+                if timeout 90 sudo docker exec "$DK_PG_CID" pg_basebackup -U dokploy -D - -F t -X fetch -c fast >/tmp/_dokploy_base.tar 2>/dev/null && [ -s /tmp/_dokploy_base.tar ]; then
+                  sudo mv /tmp/_dokploy_base.tar /etc/dokploy/_live_dumps/dokploy-postgres.base.tar
+                  echo "[P2P-HANDOFF] Hot clone OK! dokploy-postgres.base.tar ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.base.tar) bytes, users=${LIVE_UCNT})"
+                  BASE_OK=1
+                else
+                  rm -f /tmp/_dokploy_base.tar
+                fi
+              fi
+              DUMP_OK=0
+              for _try in 1 2 3; do
+                sudo docker exec "$DK_PG_CID" psql -U dokploy -d dokploy -c "CHECKPOINT;" >/dev/null 2>&1 || true
+                timeout 45 sudo docker exec "$DK_PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /etc/dokploy/_live_dumps/dokploy-postgres.sql >/dev/null || true
+                if sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.sql; then
+                  if [ "${LIVE_UCNT:-0}" -ge 1 ] 2>/dev/null; then
+                    if sudo grep -qE 'COPY public\."?user"?|INSERT INTO public\."?user"?' /etc/dokploy/_live_dumps/dokploy-postgres.sql 2>/dev/null; then
+                      DUMP_OK=1; break
+                    fi
+                  else
+                    DUMP_OK=1; break
+                  fi
+                fi
+                echo "[P2P-HANDOFF][RETRY ${_try}/3] dokploy-postgres dump incomplete — retrying (zero downtime)..."
+                sleep 2
+              done
+              if [ "$DUMP_OK" = "1" ]; then
+                echo "[P2P-HANDOFF] dokploy-postgres verified dump OK ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.sql) bytes, users=${LIVE_UCNT})"
+              elif [ "$BASE_OK" = "0" ]; then
+                echo "[P2P-HANDOFF][WARN] dokploy-postgres dump could not be verified (users=${LIVE_UCNT})"
+              fi
+            fi
+            DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
+            [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
+            if [ -n "${DK_CID:-}" ]; then
+              DK_TMP_ENV=$(mktemp)
+              DK_ALL_ENV=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" 2>/dev/null || true)
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                val=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}=//p" | head -n1)
+                [ -n "$val" ] && printf '%s=%s\n' "$sk" "$val" >> "$DK_TMP_ENV"
+                if ! grep -q "^${sk}=" "$DK_TMP_ENV" 2>/dev/null; then
+                  fpath=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}_FILE=//p" | head -n1)
+                  [ -z "$fpath" ] && [ "$sk" = "BETTER_AUTH_SECRET" ] && fpath="/run/secrets/dokploy-auth-secret"
+                  if [ -n "$fpath" ]; then
+                    fval=$(sudo docker exec "$DK_CID" sh -c "test -r '$fpath' && tr -d '\r\n' < '$fpath'" 2>/dev/null || true)
+                    [ -n "$fval" ] && printf '%s=%s\n' "$sk" "$fval" >> "$DK_TMP_ENV"
+                  fi
+                fi
+              done
+              if [ -s "$DK_TMP_ENV" ]; then
+                sudo cp "$DK_TMP_ENV" /etc/dokploy/_dokploy_auth_secret.env
+                sudo chmod 600 /etc/dokploy/_dokploy_auth_secret.env 2>/dev/null || true
+                echo "[P2P-HANDOFF] Saved Dokploy auth secrets: $(cut -d= -f1 "$DK_TMP_ENV" | tr '\n' ' ')"
+              fi
+              rm -f "$DK_TMP_ENV"
+            fi
+            CORE_P2P="/etc/dokploy"
+            sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
+            for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
+            echo "[P2P-HANDOFF] Creating snapshot for direct transfer..."
+            rc=0
+            sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+              --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+              --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+              --anchored --exclude-from=/tmp/cf_router/db_excludes.txt \
+              -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/tmp/cf_router/p2p_tar.log || rc=$?
+            sudo rm -rf /etc/dokploy/_handoff /etc/dokploy/_live_dumps
+            exec 8>&-
+            # tar exit 1 = "file changed while reading": normal on a live server, and the final sync covers it
+            if [ "$rc" -gt 1 ] || ! sudo test -s "$P2P_SNAP"; then
+              echo "[P2P-HANDOFF][ERROR] Snapshot failed (tar rc=$rc)"; tail -n 5 /tmp/cf_router/p2p_tar.log; return 1
+            fi
+
+            P2P_TOK="v2-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+            P2P_KEY=$(python3 /tmp/handoff.py key "$P2P_TOK")
+            echo "::add-mask::$P2P_KEY"
+            sudo -E python3 /tmp/handoff.py server "$P2P_TOK" "$P2P_SNAP" "$((START_EPOCH + TOTAL_SECONDS))" 8>&- &
+            control_ok http://127.0.0.1:9991 10 || return 1
+
+            # Separate control tunnel: reaches THIS runner even while both runners share the main tunnel
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:9991 >/tmp/cf_router/p2p_tunnel.log 2>&1 8>&- &
+            echo $! > /tmp/cf_router/p2p_tunnel.pid
+            for _ in $(seq 1 20); do
+              P2P_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf_router/p2p_tunnel.log 2>/dev/null | grep -v '//api\.' | head -n1 || true)
+              [ -n "$P2P_URL" ] && break
+              sleep 1
+            done
+            if [ -n "$P2P_URL" ]; then sleep 5; fi
+            if [ -z "$P2P_URL" ] || ! control_ok "$P2P_URL" 15; then
+              echo "[P2P-HANDOFF] Control tunnel unavailable; using the main tunnel instead."
+              P2P_URL="https://p2p-handoff.${ROOT_DOMAIN}"
+              control_ok "$P2P_URL" 10 || return 1
+            fi
+            dispatch_next_session "$P2P_URL" "$P2P_TOK" || return 1
+            echo "[24/7-RENEW] Next runner triggered. Waiting until all of its apps are up..."
+            /tmp/notify.sh "Handoff started: ${PANEL_URL} (old runner still serving)" &
+          }
+
+          cat << 'BKEOF' > /tmp/run_backup.sh
+          #!/usr/bin/env bash
+          set -u
+          REASON="${1:-sync}"
+          [ "${ENABLE_SYNC:-false}" = "true" ] || exit 0
+          [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] || exit 0
+
+          exec 9>/tmp/cf_router/backup.lock
+          if [ "$REASON" = "shutdown" ]; then
+            flock 9
+          elif ! flock -n 9; then
+            touch /tmp/cf_router/rt_dirty
+            exit 0
+          fi
+
+          get_data_hash() {
+            sudo find /var/lib/docker/volumes /etc/dokploy -maxdepth 5 \
+              -not -path '*/_live_dumps/*' -not -path '*/_container_diffs/*' \
+              -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -path '*/dokploy-redis/*' \
+              -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}'
+          }
+
+          do_snapshot() {
+            local why="$1"
+            if [ "$why" = "30m-periodic" ] && [ -f /tmp/cf_router/last_data_hash ]; then
+              local cur_dh
+              cur_dh=$(get_data_hash)
+              if [ "$cur_dh" = "$(cat /tmp/cf_router/last_data_hash)" ]; then
+                echo "[30m-periodic] No changes detected — skipping upload (0s)."
+                return 0
+              fi
+            fi
+            if ! sudo docker ps -q 2>/dev/null | grep -q .; then
+              echo "[SYNC-BACKUP:${why}] No running containers — skipping backup to protect existing snapshot."
+              return 0
+            fi
+            local t0
+            t0=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Creating full-engine snapshot (/var/lib/docker + /etc/dokploy)..."
+
+            sudo rm -rf /etc/dokploy/_live_dumps && sudo mkdir -p /etc/dokploy/_live_dumps
+            sudo -E python3 /tmp/handoff.py export-engine || true
+            BK_PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$BK_PG_CID" ]; then
+              sudo docker exec "$BK_PG_CID" psql -U dokploy -d dokploy -c "CHECKPOINT;" >/dev/null 2>&1 || true
+              sudo docker exec "$BK_PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /etc/dokploy/_live_dumps/dokploy-postgres.sql >/dev/null || true
+              UCNT=$(sudo docker exec "$BK_PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+              echo "[SYNC-BACKUP] Dumped dokploy-postgres ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.sql 2>/dev/null || echo 0) bytes, users=${UCNT})"
+            fi
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
+              case "$cname" in
+                ""|cf-auto-proxy|dokploy*|coolify*) continue ;;
+              esac
+              case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in
+                *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;;
+                *) continue ;;
+              esac
+              (
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1' 2>/dev/null; then
+                  m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
+                  m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$m_user" ] && [ -n "$m_pass" ]; then
+                    sudo docker exec "$cid" mongodump -u "$m_user" -p "$m_pass" --authenticationDatabase admin --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                  else
+                    sudo docker exec "$cid" mongodump --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
+                  sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
+                fi
+              ) &
+            done
+            wait
+
+            # Persist Dokploy encryption secrets (both direct ENV vars AND v0.29.3+ Docker Swarm secret files!)
+            DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
+            [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
+            if [ -n "${DK_CID:-}" ]; then
+              DK_TMP_ENV=$(mktemp)
+              DK_ALL_ENV=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" 2>/dev/null || true)
+              # 1) Direct env vars
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                val=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}=//p" | head -n1)
+                if [ -n "$val" ]; then
+                  printf '%s=%s\n' "$sk" "$val" >> "$DK_TMP_ENV"
+                fi
+              done
+              # 2) Docker Swarm *_FILE secrets (e.g. BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy-auth-secret)
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                if ! grep -q "^${sk}=" "$DK_TMP_ENV" 2>/dev/null; then
+                  fpath=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}_FILE=//p" | head -n1)
+                  [ -z "$fpath" ] && [ "$sk" = "BETTER_AUTH_SECRET" ] && fpath="/run/secrets/dokploy-auth-secret"
+                  if [ -n "$fpath" ]; then
+                    fval=$(sudo docker exec "$DK_CID" sh -c "test -r '$fpath' && tr -d '\r\n' < '$fpath'" 2>/dev/null || true)
+                    if [ -n "$fval" ]; then
+                      printf '%s=%s\n' "$sk" "$fval" >> "$DK_TMP_ENV"
+                    fi
+                  fi
+                fi
+              done
+              if [ -s "$DK_TMP_ENV" ]; then
+                sudo cp "$DK_TMP_ENV" /etc/dokploy/_dokploy_auth_secret.env
+                sudo chmod 600 /etc/dokploy/_dokploy_auth_secret.env 2>/dev/null || true
+                echo "[SYNC-BACKUP] Saved Dokploy auth secret key(s): $(cut -d= -f1 "$DK_TMP_ENV" | tr '\n' ' ')"
+              fi
+              rm -f "$DK_TMP_ENV"
+            fi
+
+            if [ "$why" = "shutdown" ]; then
+              sudo docker stop $(sudo docker ps -q) >/dev/null 2>&1 || true
+              sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
+              sudo rm -rf /etc/dokploy/_live_dumps
+            fi
+
+            sync
+            sudo rm -rf /tmp/bk_parts /tmp/bk_state && mkdir -p /tmp/bk_parts /tmp/bk_state /tmp/cf_router/vol_hashes
+            local core_hash
+            core_hash=$(sudo find /etc/dokploy -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+            local prev_core_hash=""
+            [ -f /tmp/cf_router/vol_hashes/_core ] && prev_core_hash=$(cat /tmp/cf_router/vol_hashes/_core 2>/dev/null || true)
+
+            local changed_count=0
+            local shard_off=0
+            if [ "$core_hash" != "$prev_core_hash" ] || [ "$why" = "shutdown" ]; then
+              sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                --exclude='*.log' --exclude='*.log.*' --exclude='*/.cache/*' --exclude='*/tmp/*' \
+                -cpf - /etc/dokploy 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts core "$core_hash" /tmp/bk_state/core.meta.json "$shard_off"
+              if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+                /tmp/notify.sh "[ERROR] Core backup failed (${why}) on ${PANEL_URL:-server}" &
+                rm -rf /tmp/bk_parts /tmp/bk_state
+                return 1
+              fi
+              echo "$core_hash" > /tmp/cf_router/vol_hashes/_core
+              changed_count=$((changed_count + 1))
+              shard_off=$((shard_off + 2))
+            fi
+
+            : > /tmp/bk_state/active_vols.txt
+            for vname in $(sudo find /var/lib/docker/volumes -maxdepth 1 -mindepth 1 -type d -printf '%f\n' 2>/dev/null); do
+              local vdir="/var/lib/docker/volumes/${vname}"
+              echo "$vname" >> /tmp/bk_state/active_vols.txt
+              local vid
+              vid=$(printf '%s' "$vname" | md5sum | awk '{print substr($1,1,12)}')
+              local vhash
+              vhash=$(sudo find "$vdir" -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+              local prev_vh=""
+              [ -f "/tmp/cf_router/vol_hashes/vol_${vid}" ] && prev_vh=$(cat "/tmp/cf_router/vol_hashes/vol_${vid}" 2>/dev/null || true)
+              if [ "$vhash" != "$prev_vh" ]; then
+                sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                  --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+                  --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+                  -C /var/lib/docker/volumes -cpf - "./$vname" 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts "vol:${vname}" "$vhash" "/tmp/bk_state/vol_${vid}.meta.json" "$shard_off"
+                if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+                  /tmp/notify.sh "[ERROR] Volume backup failed (${vname}) on ${PANEL_URL:-server}" &
+                  rm -rf /tmp/bk_parts /tmp/bk_state
+                  return 1
+                fi
+                echo "$vhash" > "/tmp/cf_router/vol_hashes/vol_${vid}"
+                changed_count=$((changed_count + 1))
+                shard_off=$((shard_off + 2))
+              fi
+            done
+
+            if [ "$changed_count" -gt 0 ]; then
+              if ! python3 /tmp/gh_release_sync.py finalize_incremental /tmp/bk_state /tmp/bk_state/active_vols.txt; then
+                /tmp/notify.sh "[ERROR] Incremental manifest commit failed (${why}) on ${PANEL_URL:-server}" &
+                rm -rf /tmp/bk_parts /tmp/bk_state
+                return 1
+              fi
+            else
+              echo "[SYNC-BACKUP:${why}] All volumes unchanged — 0 bytes uploaded."
+            fi
+            get_data_hash > /tmp/cf_router/last_data_hash 2>/dev/null || true
+            rm -rf /tmp/bk_parts /tmp/bk_state
+            date +%s > /tmp/cf_router/last_bk_ts
+            local t1
+            t1=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Incremental snapshot (${changed_count} changed target(s)) done in $((t1 - t0))s."
+          }
+
+          do_snapshot "$REASON"
+          if [ -f /tmp/cf_router/rt_dirty ]; then
+            rm -f /tmp/cf_router/rt_dirty
+            do_snapshot "realtime-queued"
+          fi
+          BKEOF
+          chmod +x /tmp/run_backup.sh
+
+          discover_app_hosts() {
+            {
+              sudo grep -rhoE 'Host\(`[^`]+`\)' /etc/dokploy/traefik/dynamic/ 2>/dev/null || true
+              sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
+            } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE "^(localhost|127\.0\.0\.1|.*\.localhost|${PANEL_SUB}\.${ROOT_DOMAIN})$" | sort -u || true
+          }
+
+          sync_app_routes() {
+            [ -f /tmp/cf_router/p2p_active ] && return 0
+            local hosts
+            hosts=$(discover_app_hosts)
+            local hosts_hash
+            hosts_hash=$(echo "$hosts" | sha256sum | awk '{print $1}')
+            if [ -f /tmp/cf_router/last_hash ] && [ "$(cat /tmp/cf_router/last_hash)" = "$hosts_hash" ]; then
+              return 0
+            fi
+
+            python3 - "$hosts" "$ROOT_DOMAIN" "$PANEL_SUB" << 'PYEOF'
+          import re, sys
+
+          hosts = [h.strip() for h in sys.argv[1].splitlines() if h.strip()]
+          root_domain = sys.argv[2].strip().lower()
+          panel_sub = sys.argv[3].strip().lower()
+
+          used_subs = {panel_sub}
+          mappings = []
+
+          for h in hosts:
+              hl = h.lower()
+              first_lbl = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-')
+              clean_lbl = re.sub(r'-[a-z0-9]{16,}$', '', first_lbl).strip('-')
+              clean_lbl = re.sub(r'(?:-[0-9a-f]{4,})?(?:-\d{1,3}){4}$', '', clean_lbl).strip('-')
+              parts = clean_lbl.split('-')
+              if len(parts) == 2 and parts[0] == parts[1]:
+                  clean_lbl = parts[0]
+              has_random_id = (clean_lbl != first_lbl and len(clean_lbl) >= 2)
+
+              if hl.endswith('.' + root_domain) and not has_random_id:
+                  sub = hl[:-(len(root_domain) + 1)]
+                  used_subs.add(sub)
+                  mappings.append((h, hl, False))
+              else:
+                  base = clean_lbl or 'app'
+                  sub = base
+                  idx = 2
+                  while sub in used_subs:
+                      sub = f"{base}-{idx}"
+                      idx += 1
+                  used_subs.add(sub)
+                  public_host = f"{sub}.{root_domain}"
+                  mappings.append((h, public_host, True))
+
+          with open('/tmp/cf_router/app_map.txt', 'w', encoding='utf-8') as f:
+              for orig, pub, _ in mappings:
+                  f.write(f"{orig}\t{pub}\n")
+
+          servers = []
+          for orig, pub, needs_alias in mappings:
+              if needs_alias:
+                  servers.append(f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {pub};
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host {orig};
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}""")
+
+          nginx_conf = f"""events {{ worker_connections 1024; }}
+          http {{
+            server_names_hash_bucket_size 256;
+            map $http_upgrade $connection_upgrade {{
+              default upgrade;
+              '' close;
+            }}
+            {"".join(servers)}
+            server {{
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}
+          }}
+          """
+          with open('/tmp/cf_router/nginx.conf', 'w', encoding='utf-8') as f:
+              f.write(nginx_conf)
+          PYEOF
+
+            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+              sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1
+              echo "$hosts_hash" > /tmp/cf_router/last_hash
+
+              while IFS=$'\t' read -r orig pub; do
+                [ -z "$orig" ] && continue
+                local url="https://${pub}"
+                if ! grep -q "| ${url} |" "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+                  echo "=========================================================="
+                  echo " APP AUTO-LINKED!"
+                  echo " Public URL   : ${url}"
+                  echo " Dokploy Host : ${orig}"
+                  echo "=========================================================="
+                  echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
+                  /tmp/notify.sh "App Auto-Linked: ${url}" &
+                fi
+              done < /tmp/cf_router/app_map.txt
+            else
+              echo "[ERROR] Nginx config test failed!"
+            fi
+          }
+
+          auto_patch_wordpress() {
+            for cid in $(sudo docker ps --format '{{.ID}} {{.Image}} {{.Names}}' 2>/dev/null | awk 'tolower($2 $3) ~ /(wordpress|wp[-_])/ {print $1}'); do
+              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php >/dev/null 2>&1; then
+                continue
+              fi
+
+              local wp_host=""
+              wp_host=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null | grep '^WP_DOMAIN=' | head -n1 | cut -d= -f2- || true)
+              if [ -z "$wp_host" ]; then
+                wp_host=$(sudo docker inspect --format '{{json .Config.Labels}}' "$cid" 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' | head -n1 | sed -E 's/Host\(`([^`]+)`\)/\1/' || true)
+              fi
+              [ -z "$wp_host" ] && continue
+
+              local pub_host="$wp_host"
+              if [ -f /tmp/cf_router/app_map.txt ]; then
+                local mapped
+                mapped=$(awk -F'\t' -v h="$wp_host" '$1==h {print $2; exit}' /tmp/cf_router/app_map.txt || true)
+                [ -n "$mapped" ] && pub_host="$mapped"
+              fi
+
+              local app_url="https://${pub_host}"
+              local stamp_file="/tmp/cf_router/wp_patched_${cid}"
+              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ] && sudo docker exec "$cid" grep -q "HTTP_HOST.*${pub_host}" /var/www/html/wp-config.php 2>/dev/null; then
+                continue
+              fi
+
+              local tmp_cfg="/tmp/cf_router/wp_cfg_${cid}.php"
+              if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
+                sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
+                sudo chmod 644 "$tmp_cfg"
+                python3 - "$tmp_cfg" "$app_url" "$pub_host" << 'PYEOF'
+          import re, sys
+          path, url, host = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, 'r', encoding='utf-8') as f:
+              content = f.read()
+          content = re.sub(
+              r"\n?// AUTO_CF_HTTPS_FIX_START.*?// AUTO_CF_HTTPS_FIX_END\n?",
+              "\n",
+              content,
+              flags=re.DOTALL,
+          )
+          inject = (
+              "\n// AUTO_CF_HTTPS_FIX_START\n"
+              "$_SERVER['HTTPS'] = 'on';\n"
+              f"$_SERVER['HTTP_HOST'] = '{host}';\n"
+              f"if (!defined('WP_HOME')) define('WP_HOME', '{url}');\n"
+              f"if (!defined('WP_SITEURL')) define('WP_SITEURL', '{url}');\n"
+              "// AUTO_CF_HTTPS_FIX_END\n"
+          )
+          if content.startswith('<?php'):
+              content = '<?php' + inject + content[5:]
+          else:
+              content = '<?php' + inject + '?>\n' + content
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(content)
+          PYEOF
+                sudo docker cp "$tmp_cfg" "${cid}:/var/www/html/wp-config.php"
+                sudo docker exec "$cid" chown www-data:www-data /var/www/html/wp-config.php 2>/dev/null || true
+                echo "$app_url" > "$stamp_file"
+                echo "[AUTO-WP-FIX] Patched HTTPS, HTTP_HOST & WP_HOME/WP_SITEURL ($app_url) in container $cid"
+                rm -f "$tmp_cfg"
+              fi
+            done
+          }
+
+          get_struct_hash() {
+            {
+              sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
+              sudo docker volume ls -q 2>/dev/null | sort
+              sudo find /etc/dokploy/compose -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
+              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/wp-content/themes/* /var/lib/docker/volumes/*/_data/wp-content/plugins/* 2>/dev/null' | sort
+            } | sha256sum | awk '{print $1}'
+          }
+
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            get_struct_hash > /tmp/cf_router/last_struct_hash
+            (
+              sudo docker events --filter 'type=container' --filter 'type=volume' --filter 'type=service' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
+                case "$eact" in
+                  create|destroy|remove|update)
+                    [[ "$ename" == "cf-auto-proxy" ]] && continue
+                    date +%s > /tmp/cf_router/rt_pending
+                    echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
+                    ;;
+                esac
+              done
+            ) &
+          fi
+
+          # ---- Zero-drop handoff (new runner side): nothing public happens until every app is ready ----
+          if [ -f /tmp/cf_router/pending.json ]; then
+            echo "[HANDOFF] Verifying every app before taking traffic..."
+            while [ -f /tmp/cf_router/pending.json ]; do
+              sync_app_routes || true
+              auto_patch_wordpress || true
+              rc=0; ho check || rc=$?
+              if [ "$rc" = "0" ]; then break; fi
+              if [ "$rc" = "3" ]; then exit 1; fi
+              sleep 3
+            done
+            if [ -f /tmp/cf_router/pending.json ]; then
+              ho final || exit 1
+              sync_app_routes || true
+              auto_patch_wordpress || true
+              ho golive || exit 1
+            fi
+            start_tunnel
+            ho ack || exit 1
+            /tmp/notify.sh "Handoff complete: ${PANEL_URL} is now on the new runner" &
+          fi
+
+          DURATION="$DURATION_INPUT"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
+            DURATION=350
+          fi
+          TOTAL_SECONDS=$((DURATION * 60))
+          START_EPOCH=$(date +%s)
+          # Setup time counts against GitHub's 360-minute limit: always finish by minute 350 of the job
+          MAX_LEFT=$((21000 - (START_EPOCH - $(cat /tmp/cf_router/job_start 2>/dev/null || echo "$START_EPOCH"))))
+          if [ "$TOTAL_SECONDS" -gt "$MAX_LEFT" ]; then TOTAL_SECONDS="$MAX_LEFT"; fi
+          HANDOFF_LEAD=1500
+          if [ "$HANDOFF_LEAD" -gt $((TOTAL_SECONDS / 2)) ]; then HANDOFF_LEAD=$((TOTAL_SECONDS / 2)); fi
+          HANDOFF_TRIES=0
+          ELAPSED=0
+          NEXT_HEAL_EPOCH=$((START_EPOCH + 30))
+          NEXT_30M_EPOCH=$((START_EPOCH + 1800))
+
+          echo "Watchdog active for ${DURATION} minutes (4-Layer Self-Heal + Realtime Sync)..."
+          echo "=========================================================="
+          echo " DOKPLOY PANEL : ${PANEL_URL}"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
+          echo "=========================================================="
+          while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
+            sleep 3
+            NOW_EPOCH=$(date +%s)
+            ELAPSED=$((NOW_EPOCH - START_EPOCH))
+
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+            if [ ! -f /tmp/cf_router/p2p_draining ] && { [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; }; then
+              echo "[WARN] cloudflared exited; restarting..."
+              start_tunnel
+            fi
+
+            sync_app_routes || true
+            auto_patch_wordpress || true
+
+            if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
+              NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
+
+              # Layer 1: Ensure cf-auto-proxy & dokploy-traefik are alive
+              if ! sudo docker ps -q --filter "name=^/cf-auto-proxy$" | grep -q .; then
+                echo "[SELF-HEAL] cf-auto-proxy down — recreating..."
+                sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+                sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine >/dev/null 2>&1 || true
+              fi
+              if ! sudo docker ps -q --filter "name=^/dokploy-traefik$" | grep -q .; then
+                echo "[SELF-HEAL] dokploy-traefik down — restarting..."
+                sudo docker restart dokploy-traefik >/dev/null 2>&1 || sudo docker start dokploy-traefik >/dev/null 2>&1 || true
+              fi
+
+              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover (with postgres secret sync)
+              if [ "$ELAPSED" -ge 90 ] && ! curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000; then
+                last_p_heal=$(cat /tmp/cf_router/last_panel_heal 2>/dev/null || echo 0)
+                if [ $((NOW_EPOCH - last_p_heal)) -ge 90 ]; then
+                  echo "$NOW_EPOCH" > /tmp/cf_router/last_panel_heal
+                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — syncing postgres secret & restarting dokploy..."
+                  PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+                  if [ -n "$PG_CID" ]; then
+                    sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+                  fi
+                  HEAL_ENV=()
+                  if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
+                    while IFS='=' read -r k v; do
+                      case "$k" in
+                        BETTER_AUTH_SECRET|ENCRYPTION_KEY)
+                          if [ -n "$v" ]; then
+                            HEAL_ENV+=(--env-add "${k}=${v}")
+                            [ "$k" = "BETTER_AUTH_SECRET" ] && HEAL_ENV+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                            [ "$k" = "ENCRYPTION_KEY" ] && HEAL_ENV+=(--env-rm "ENCRYPTION_KEY_FILE")
+                          fi
+                          ;;
+                      esac
+                    done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
+                  fi
+                  sudo docker service update --force "${HEAL_ENV[@]}" dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
+                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — synced DB & restarted service on ${PANEL_URL}" &
+                fi
+              fi
+
+              # Layer 3: Swarm services with 0 replicas + crashed/unhealthy containers
+              for sname in $(sudo docker service ls --format '{{.Name}} {{.Replicas}}' 2>/dev/null | awk '$2 ~ /^0\// {print $1}'); do
+                [ -z "$sname" ] && continue
+                echo "[SELF-HEAL] Swarm service '$sname' at 0 replicas — forcing update..."
+                sudo docker service update --force "$sname" >/dev/null 2>&1 || true
+              done
+              for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}|{{.Label "com.docker.swarm.task.id"}}' 2>/dev/null | grep -E '[|]$' | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
+                [ -z "$cname" ] && continue
+                echo "[SELF-HEAL] Restarting crashed container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted crashed container: ${cname}" &
+              done
+              for cname in $(sudo docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null); do
+                [ -z "$cname" ] && continue
+                case "$cname" in *supabase*|*postgres*|*mysql*|*mariadb*|*mongo*|*redis*) continue ;; esac
+                echo "[SELF-HEAL] Restarting unhealthy container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
+              done
+
+              # Layer 4: Live HTTP probe for every deployed app (restart compose stack if down twice in a row)
+              if [ "$ELAPSED" -ge 90 ] && [ -s /tmp/cf_router/app_map.txt ]; then
+                while IFS=$'\t' read -r orig pub; do
+                  [ -z "$orig" ] && continue
+                  hcode=$(curl -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || echo "000")
+                  fcount_file="/tmp/cf_router/app_fail_${pub}"
+                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ]; then
+                    fc=$(($(cat "$fcount_file" 2>/dev/null || echo 0) + 1))
+                    echo "$fc" > "$fcount_file"
+                    if [ "$fc" -ge 2 ]; then
+                      echo "0" > "$fcount_file"
+                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing compose stacks up..."
+                      if sudo test -d /etc/dokploy/compose; then
+                        for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+                          cdir=$(dirname "$cfile")
+                          pname=$(basename "$(dirname "$cdir")")
+                          sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                        done
+                      fi
+                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — auto-restarted" &
+                    fi
+                  else
+                    rm -f "$fcount_file"
+                  fi
+                done < /tmp/cf_router/app_map.txt
+              fi
+            fi
+
+            if [ -f /tmp/cf_router/p2p_ack ]; then
+              touch /tmp/cf_router/renew_ok
+              echo "[24/7-RENEW] New runner is live with every app up. Old runner exits now."
+              break
+            elif [ -f /tmp/cf_router/p2p_fail ]; then
+              echo "[24/7-RENEW] Handoff attempt ${HANDOFF_TRIES} did not finish; this runner keeps serving."
+              stop_handoff
+            elif [ "$AUTO_RENEW" = "true" ] && [ "$ENABLE_SYNC" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] \
+              && [ ! -f /tmp/cf_router/p2p_active ] && [ "$HANDOFF_TRIES" -lt 3 ] \
+              && [ "$ELAPSED" -ge $((TOTAL_SECONDS - HANDOFF_LEAD)) ] \
+              && { [ "$HANDOFF_TRIES" = "0" ] || [ $((TOTAL_SECONDS - ELAPSED)) -ge 600 ]; }; then
+              if [ $((TOTAL_SECONDS - ELAPSED)) -gt $((HANDOFF_LEAD * 4 / 5)) ] && ho busy; then
+                echo "[24/7-RENEW] A deployment is running in the panel; waiting for it before the snapshot..."
+              else
+                HANDOFF_TRIES=$((HANDOFF_TRIES + 1))
+                if ! begin_handoff; then
+                  echo "[24/7-RENEW][WARN] Could not start the handoff; this runner keeps serving."
+                  stop_handoff
+                fi
+              fi
+            fi
+
+            if [ "$ENABLE_SYNC" = "true" ] && [ ! -f /tmp/cf_router/p2p_active ]; then
+              cur_struct=$(get_struct_hash)
+              if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
+                echo "$cur_struct" > /tmp/cf_router/last_struct_hash
+                date +%s > /tmp/cf_router/rt_pending
+              fi
+
+              if [ -f /tmp/cf_router/rt_pending ]; then
+                now_ts=$(date +%s)
+                pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
+                last_bk=$(cat /tmp/cf_router/last_bk_ts 2>/dev/null || echo 0)
+                if [ $((now_ts - pend_ts)) -ge 20 ] && [ $((now_ts - last_bk)) -ge 180 ]; then
+                  rm -f /tmp/cf_router/rt_pending
+                  echo "[REALTIME-SYNC] Change settled — uploading full-engine snapshot..."
+                  /tmp/run_backup.sh "realtime" &
+                fi
+              fi
+
+              if [ "$NOW_EPOCH" -ge "$NEXT_30M_EPOCH" ]; then
+                NEXT_30M_EPOCH=$((NOW_EPOCH + 1800))
+                if DUP_RUNS=$(ho dup); then
+                  echo "::warning::Another session is running next to this one (run ${DUP_RUNS}). Keep only one, or data will split."
+                  /tmp/notify.sh "[WARN] Two sessions are live for ${PANEL_URL} (other run: ${DUP_RUNS}). Keep only one." &
+                fi
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing full-engine snapshot to $GH_REPO..."
+                /tmp/run_backup.sh "30m-periodic" &
+              fi
+            fi
+          done
+          if [ -f /tmp/cf_router/p2p_active ] && [ ! -f /tmp/cf_router/renew_ok ]; then
+            # Out of time mid-handoff: a committed switch is finished, anything earlier is cancelled
+            curl -fsS --max-time 5 http://127.0.0.1:9992/abort >/dev/null 2>&1 || true
+            for _ in $(seq 1 130); do
+              if [ -f /tmp/cf_router/p2p_ack ]; then touch /tmp/cf_router/renew_ok; break; fi
+              if [ -f /tmp/cf_router/p2p_fail ]; then break; fi
+              sleep 1
+            done
+          fi
+          if [ ! -f /tmp/cf_router/renew_ok ]; then echo "Requested duration (${DURATION}m) reached. Shutting down."; fi
+
+      - name: Final Clean Shutdown Snapshot & 24/7 Auto-Renew
+        if: ${{ always() }}
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          JOB_STATUS: ${{ job.status }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          IN_VER: ${{ inputs.dokploy_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
+        run: |
+          if [ -f /tmp/cf_router/standdown ]; then
+            echo "[HANDOFF] The old runner is still in charge; nothing to do here."
+            exit 0
+          fi
+          if [ -f /tmp/cf_router/pending.json ] && sudo -E python3 /tmp/handoff.py give-up; then
+            echo "[HANDOFF] Told the old runner to keep serving; it will retry."
+            exit 0
+          fi
+          if [ -f /tmp/cf_router/renew_ok ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
+            exit 0
+          fi
+          if [ "$JOB_STATUS" != "failure" ] && [ "$JOB_STATUS" != "cancelled" ] && [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
+            /tmp/run_backup.sh "shutdown" || true
+          fi
+          if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            WF_FILE=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            rc=0; sudo -E python3 /tmp/handoff.py may-dispatch || rc=$?
+            if [ "$rc" = "4" ]; then
+              echo "[24/7-RENEW] A newer session is already running; not starting another one."
+              exit 0
+            fi
+            echo "[24/7-RENEW] Dispatching next session for $WF_FILE on $GITHUB_REF_NAME..."
+            PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"dokploy_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
+            OK=0
+            for TK in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$TK" ] && continue
+              if curl -fsS -X POST -H "Authorization: Bearer $TK" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$WF_FILE/dispatches" \
+                -d "$PAYLOAD" >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+            done
+            if [ "$OK" = "1" ]; then
+              echo "[24/7-RENEW] Next session triggered successfully!"
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "Session Renewed (24/7): https://${IN_SUB}.${IN_DOM}" || true
+            else
+              echo "[WARN] Auto-renew failed (check token 'workflow' permission or repo Actions permissions)."
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "[WARN] Auto-renew dispatch failed for ${IN_SUB}.${IN_DOM}" || true
+            fi
+          fi
