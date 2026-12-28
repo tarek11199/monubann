@@ -903,7 +903,7 @@ jobs:
           OLD runner: prepare -> server            NEW runner: fetch-key -> restore-engine -> check -> final -> golive -> ack
           The old runner keeps serving until the new one has every app up, holds the last writes, and is on the tunnel.
           """
-          import hashlib, hmac, http.client, http.server, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
+          import gzip, hashlib, hmac, http.client, http.server, json, os, re, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time
           import urllib.error, urllib.request
 
           PLATFORM = os.environ.get("HO_PLATFORM", "dokploy")
@@ -1129,6 +1129,7 @@ jobs:
                   if os.path.exists(f"{CTL}/{f}"):
                       os.unlink(f"{CTL}/{f}")
               open(MARKER, "w").close()
+              subprocess.run(["sync"])
               cs = containers()
               apps = [c for c in cs if not c["infra"]]
               engine = export_engine()
@@ -1241,6 +1242,88 @@ jobs:
               return re.sub(r"(?m)^(\s*server\s*\{)", lambda m: m.group(1) + GATE_LOC, txt)
 
 
+          # ---------------------------------------------------------------- delta sync (both sides)
+          BLK, BIG = 1 << 20, 32 << 20
+
+
+          def listing(src):
+              """{path: [type, size, mtime_ns, mode, uid, gid, ctime_ns, inode if hard-linked, link target]}"""
+              res, todo = {}, [src]
+              while todo:
+                  p = todo.pop()
+                  try:
+                      st = os.lstat(p)
+                      k = "f" if stat.S_ISREG(st.st_mode) else "d" if stat.S_ISDIR(st.st_mode) else "l" if stat.S_ISLNK(st.st_mode) else ""
+                      if not k:
+                          continue
+                      res[p] = [k, st.st_size if k == "f" else 0, st.st_mtime_ns, stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, st.st_ctime_ns,
+                                st.st_ino if k == "f" and st.st_nlink > 1 else 0, os.readlink(p) if k == "l" else ""]
+                      if k == "d":
+                          todo += [os.path.join(p, n) for n in os.listdir(p)]
+                  except OSError:
+                      continue                    # vanished while listing
+              return res
+
+
+          def top_only(paths):
+              res = []
+              for p in sorted(set(paths)):
+                  if not any(p == q or p.startswith(q + "/") for q in res):
+                      res.append(p)
+              return res
+
+
+          def touches(c, srcs):
+              return any(a == b or a.startswith(b + "/") or b.startswith(a + "/") for a in c["src"] for b in srcs)
+
+
+          def block_hashes(path):
+              from concurrent.futures import ThreadPoolExecutor
+              n = (os.path.getsize(path) + BLK - 1) // BLK
+              with open(path, "rb") as f, ThreadPoolExecutor(4) as ex:
+                  return list(ex.map(lambda i: hashlib.blake2b(os.pread(f.fileno(), BLK, i * BLK), digest_size=16).hexdigest(), range(n), chunksize=16))
+
+
+          def pack_delta(dest, paths, blocks, strict):
+              """Whole files go into files.tar.zst; big files the other side already has are sent as changed 1 MiB blocks only."""
+              d = dest + ".d"
+              shutil.rmtree(d, ignore_errors=True)
+              os.makedirs(d, mode=0o700)
+              meta = []
+              with open(f"{d}/blocks", "wb") as bf:
+                  for p, theirs in blocks.items():
+                      try:
+                          mine, st = block_hashes(p), os.lstat(p)
+                          idx = [i for i, h in enumerate(mine) if i >= len(theirs) or theirs[i] != h]
+                          lens = []
+                          with open(p, "rb") as f:
+                              for i in idx:
+                                  b = os.pread(f.fileno(), BLK, i * BLK)
+                                  lens.append(len(b))
+                                  bf.write(b)
+                          meta.append([p, st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, idx, lens])
+                      except OSError:
+                          if strict:
+                              raise
+              save(f"{d}/meta.json", meta)
+              subprocess.run(["zstd", "-q", "-T0", "-1", "--rm", f"{d}/blocks"], check=True)
+              with open(f"{d}/list", "w", errors="surrogateescape") as f:
+                  f.write("".join(p.lstrip("/") + "\0" for p in paths if os.path.lexists(p)))
+              r = subprocess.run(["tar", "--format=posix", "--numeric-owner", "--xattrs", "--no-recursion", "-I", "zstd -T0 -1", "-C", "/", "-cpf", f"{d}/files.tar.zst",
+                                  "--null", "-T", f"{d}/list"], capture_output=True, text=True)
+              if r.returncode > (1 if strict else 2):
+                  raise RuntimeError(f"tar failed: {r.stderr[-300:]}")
+              os.unlink(f"{d}/list")
+              if subprocess.run(["tar", "-C", d, "-cf", dest, "."]).returncode:
+                  raise RuntimeError("could not pack the changes (disk full?)")
+              shutil.rmtree(d)
+
+
+          def write_json(path, obj):
+              with gzip.open(path, "wt", compresslevel=1) as f:
+                  json.dump(obj, f)
+
+
           class Old:
               def __init__(self, nonce, snap, deadline):
                   self.key, self.base = derive_key(nonce), f"/_p2p_handoff_{nonce}"
@@ -1250,13 +1333,14 @@ jobs:
                   self.cv = threading.Condition()
                   self.hold_t = self.commit_t = 0
                   self.exp = load(EXPECTED, {})
+                  self.jobs, self.srcs, self.ice, self.iced, self.froze = {}, [], [], [], 0
                   self.plain = open(NGX).read()
                   if not ngx_write(ngx_control(self.plain, self.base)):
                       log("nginx rejected the control route")
                   self.write()
 
               def info(self):
-                  return {"state": self.state, "reason": self.reason, "remaining": int(self.deadline - time.time())}
+                  return {"state": self.state, "reason": self.reason, "remaining": int(self.deadline - time.time()), "proto": 3}
 
               def write(self):
                   save(f"{CTL}/handoff_state.json", self.info())
@@ -1267,19 +1351,22 @@ jobs:
                           return
                       self.state, self.reason, self.gate = state, why, "open"
                       self.cv.notify_all()
+                  self.thaw()
+                  if os.path.exists(f"{CTL}/no_heal"):
+                      os.unlink(f"{CTL}/no_heal")
                   log(f"attempt ended: {why}. Still serving from this runner, nothing dropped.")
                   self.write()
                   open(f"{CTL}/p2p_fail", "w").close()
 
-              def start_final(self):
+              def start_final(self, v=0):
                   with self.cv:
                       if self.state != "serving":
                           return
                       self.state = "syncing"
                   self.write()
-                  threading.Thread(target=self._final, daemon=True).start()
+                  threading.Thread(target=self._final, args=(v,), daemon=True).start()
 
-              def _final(self):
+              def _final(self, v):
                   try:
                       if fingerprint() != self.exp.get("fingerprint"):
                           return self.fail("apps were deployed or changed during the handoff; a fresh snapshot is needed")
@@ -1288,7 +1375,19 @@ jobs:
                       if not ngx_write(ngx_gated(ngx_control(self.plain, self.base))):
                           return self.fail("nginx rejected the write-hold config")
                       log("holding new writes (POST/PUT/PATCH/DELETE); reads keep flowing")
+                      open(f"{CTL}/no_heal", "w").close()           # the watchdog must not restart apps now
                       time.sleep(2)
+                      if v == 3:
+                          if self.freeze():
+                              self.manifest(f"{CTL}/job_final")
+                              self.jobs["final"] = "ready"
+                              with self.cv:
+                                  if self.state == "syncing":
+                                      self.state = "frozen"
+                              self.write()
+                          if self.state in ("failed", "aborted") and self.iced:
+                              run(["docker", "unpause"] + self.iced)
+                          return
                       self.bundle()
                       with self.cv:
                           if self.state == "syncing":
@@ -1332,6 +1431,78 @@ jobs:
                       raise RuntimeError("could not pack the final bundle")
                   shutil.rmtree(d)
                   log(f"final sync ready in {time.time() - t:.1f}s: {len(full)} full volume(s), {len(incr)} changed file(s), {os.path.getsize(CTL + '/final.tar'):,} bytes")
+
+              # -- delta protocol: the new runner compares file lists and pulls only what differs, mostly while this one still serves
+              def manifest(self, dest):
+                  t = time.time_ns() - 20_000_000
+                  subprocess.run(["sync"])                      # later mmap writes must bump ctime again
+                  apps = [c for c in containers() if not c["infra"]]
+                  mark = os.stat(MARKER).st_mtime_ns
+                  res = {}
+                  for s in top_only([s for c in apps for s in c["src"]]):
+                      ls = listing(s)
+                      if any(c["db"] and touches(c, [s]) for c in apps) or any(e[6] > mark for e in ls.values()):
+                          res[s] = ls
+                  write_json(dest, {"marker": mark, "synced": t, "src": res})
+                  self.srcs = list(res)
+                  return res
+
+              def start_job(self, jid, op, req):
+                  if not re.fullmatch(r"[a-z0-9]{1,24}", jid) or self.jobs.get(jid):
+                      return
+                  for f in os.listdir(CTL):                     # earlier results were already downloaded
+                      if f.startswith("job_"):
+                          (shutil.rmtree if os.path.isdir(f"{CTL}/{f}") else os.unlink)(f"{CTL}/{f}")
+                  self.jobs[jid] = "busy"
+
+                  def work():
+                      try:
+                          dest = f"{CTL}/job_{jid}"
+                          if op == "manifest":
+                              self.manifest(dest)
+                          else:
+                              ps = req["paths"] + list(req["blocks"])
+                              if any("/../" in p + "/" or not any(p == s or p.startswith(s + "/") for s in self.srcs) for p in ps):
+                                  raise RuntimeError("path outside the app volumes")
+                              last = self.state == "frozen"
+                              pack_delta(dest, req["paths"], req["blocks"], last)
+                              if last:
+                                  self.thaw()
+                                  with self.cv:
+                                      if self.state == "frozen":
+                                          self.state = "synced"
+                                  log(f"final changes packed: {os.path.getsize(dest):,} bytes, apps paused for {time.time() - self.froze:.1f}s")
+                                  self.write()
+                          self.jobs[jid] = "ready"
+                      except Exception as e:
+                          self.jobs[jid] = f"error: {e}"
+                          log(f"sync step failed: {e}")
+                  threading.Thread(target=work, daemon=True).start()
+
+              def freeze(self):
+                  apps = [c for c in containers() if not c["infra"] and c["src"]]
+                  mark = os.stat(MARKER).st_mtime_ns
+                  hot = [s for s in top_only([s for c in apps for s in c["src"]])
+                         if any(c["db"] and touches(c, [s]) for c in apps) or any(e[6] > mark for e in listing(s).values())]
+                  ids = [c["id"] for c in apps if touches(c, hot)]
+                  with self.cv:
+                      if self.state != "syncing":
+                          return False
+                      self.froze = time.time()
+                      self.ice, self.iced = ids, list(ids)
+                  with open(f"{CTL}/paused_ids", "w") as f:
+                      f.write("\n".join(ids))
+                  for i in ids:
+                      run(["docker", "pause", i])
+                  return True
+
+              def thaw(self):
+                  with self.cv:
+                      ids, self.ice = self.ice, []
+                  if ids:
+                      run(["docker", "unpause"] + ids)
+                  if os.path.exists(f"{CTL}/paused_ids"):
+                      os.unlink(f"{CTL}/paused_ids")
 
               def commit(self):
                   with self.cv:
@@ -1380,8 +1551,10 @@ jobs:
                   while True:
                       time.sleep(1)
                       now = time.time()
-                      if self.state in ("syncing", "synced") and self.hold_t and now - self.hold_t > HOLD_MAX:
+                      if self.state in ("syncing", "frozen", "synced") and self.hold_t and now - self.hold_t > HOLD_MAX:
                           self.fail(f"final sync took over {HOLD_MAX}s")
+                      elif self.state == "frozen" and now - self.froze > 75:
+                          self.fail("the last changes took too long; apps resumed")
                       elif self.state == "committed" and now - self.commit_t > COMMIT_MAX:
                           self.ack()
 
@@ -1422,6 +1595,9 @@ jobs:
                           self.end_headers()
                           shutil.copyfileobj(f, self.wfile, 4 << 20)
 
+                  def body(self, raw):
+                      return json.loads(gzip.decompress(raw)) if raw else {}
+
                   def foreign(self):
                       rid = self.headers.get("X-Handoff-Run", "")
                       with old.cv:
@@ -1448,19 +1624,26 @@ jobs:
                           return self.rep(200, dict(old.info(), handoff=1))
                       if p == "/snapshot.tar.zst" and os.path.exists(old.snap):
                           return self.file(old.snap)
+                      if p.startswith("/job/"):
+                          return self.rep(200, dict(old.info(), handoff=1, job=old.jobs.get(p[5:], "")))
+                      if p.startswith("/file/") and old.jobs.get(p[6:]) == "ready":
+                          return self.file(f"{CTL}/job_{p[6:]}")
                       if p == "/final.tar" and old.state == "synced":
                           return self.file(f"{CTL}/final.tar")
                       self.rep(404)
 
                   def do_POST(self):
-                      self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                      raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                       if not self.authed():
                           return self.rep(403)
                       if self.foreign():
                           return self.refuse()
                       p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
                       if p == "/final":
-                          old.start_final()
+                          old.start_final(self.body(raw).get("v", 0))
+                      elif p == "/job":
+                          q = self.body(raw)
+                          old.start_job(q.get("id", ""), q.get("op"), q)
                       elif p == "/golive":
                           if not old.commit():
                               return self.rep(409, dict(old.info(), handoff=1))
@@ -1642,6 +1825,8 @@ jobs:
                   subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-xpf", f, "-C", "/"], check=True)
                   os.unlink(f)
                   log("consistent database volumes unpacked")
+              time.sleep(0.05)
+              open(f"{CTL}/restored", "w").close()
               if os.path.exists(f"{STAGE}/expected.json"):
                   shutil.copy(f"{STAGE}/expected.json", EXPECTED)
 
@@ -1690,7 +1875,7 @@ jobs:
                   log(f"compose stack {name} starting")
 
 
-          def not_ready():
+          def not_ready(quick=False):
               exp = load(EXPECTED, {})
               miss = [] if panel_ok() else ["panel"]
               by = {c["name"]: c for c in containers()}
@@ -1698,6 +1883,9 @@ jobs:
                   c = by.get(e["name"])
                   if not c or not c["state"].get("Running") or c["state"].get("Restarting") or c["state"].get("Paused"):
                       miss.append(e["name"])
+                  elif quick:         # it already passed its health check here; do not wait a whole interval again
+                      if c["health"] == "unhealthy":
+                          miss.append(e["name"])
                   elif c["health"] == "starting" or (e["healthy"] and c["health"] != "healthy"):
                       miss.append(f"{e['name']} (health {c['health'] or 'none'})")
               reps = dict(l.split()[:2] for l in out(["docker", "service", "ls", "--format", "{{.Name}} {{.Replicas}}"]).splitlines() if len(l.split()) > 1)
@@ -1743,10 +1931,254 @@ jobs:
               return 0 if st["ok"] >= 3 and r else 1
 
 
+          def send(path, obj):
+              p = load(PENDING)
+              req = urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}{path}", method="POST", data=gzip.compress(json.dumps(obj).encode(), 1),
+                                           headers={"X-Handoff-Token": derive_key(p["token"]), "X-Handoff-Run": os.environ.get("GITHUB_RUN_ID", ""),
+                                                    "Content-Type": "application/octet-stream", "User-Agent": "curl/8.5.0"})
+              for n in range(4):
+                  try:
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return json.loads(r.read())
+                  except (OSError, ValueError, http.client.HTTPException) as e:
+                      err = e
+                      time.sleep(1 + n)
+              raise RuntimeError(f"old runner did not accept {path}: {err}")
+
+
+          def pull(jid, dest, limit):
+              """Wait for a job on the old runner, then download its result."""
+              p, end = load(PENDING), time.time() + limit
+              while True:
+                  r = call("GET", f"/job/{jid}")
+                  if r and r["state"] in ("failed", "aborted"):
+                      raise StandDown(r["reason"])
+                  s = (r or {}).get("job") or ""
+                  if s == "ready":
+                      break
+                  if s.startswith("error"):
+                      raise RuntimeError(s)
+                  if time.time() > end:
+                      raise RuntimeError("the old runner took too long to pack the changes")
+                  time.sleep(0.4)
+              rc = subprocess.run(["curl", "-fsS", "--retry", "3", "--retry-all-errors", "--max-time", str(max(10, int(end - time.time()))), "-K", "-", "-o", dest,
+                                   f"{p['url']}/_p2p_handoff_{p['token']}/file/{jid}"],
+                                  input=f'header = "X-Handoff-Token: {derive_key(p["token"])}"\nheader = "X-Handoff-Run: {os.environ.get("GITHUB_RUN_ID", "")}"\n', text=True).returncode
+              if rc:
+                  raise RuntimeError(f"download of the changes failed (curl {rc})")
+              return os.path.getsize(dest)
+
+
+          class StandDown(Exception):
+              pass
+
+
+          class Delta:
+              def __init__(self):
+                  self.known, self.cost, self.held, self.dirty, self.n = {}, {}, {}, set(), 0
+                  try:
+                      self.restored = os.stat(f"{CTL}/restored").st_mtime_ns
+                  except OSError:
+                      self.restored = 0           # unknown: treat every local file as changed
+                  self.speed = 15e6
+
+              def job(self, op, limit, req=None, jid=None):
+                  self.n += 1
+                  jid = jid or f"{op[0]}{self.n}x{os.environ.get('GITHUB_RUN_ID', '')}"
+                  if req is not None or op == "manifest":
+                      send("/job", {"id": jid, "op": op, **(req or {})})
+                  dest = f"{CTL}/in_{jid}"
+                  return dest, pull(jid, dest, limit)
+
+              def plan(self, path):
+                  with gzip.open(path, "rt") as f:
+                      self.m = m = json.load(f)
+                  os.unlink(path)
+                  for s in m["src"]:
+                      if not s.startswith((VOLROOT + "/", ROOT + "/")) or "/../" in s + "/":
+                          raise RuntimeError(f"refusing path {s}")
+                  for c in containers():          # frozen containers can neither write nor flush over the new data
+                      if not c["infra"] and c["id"] not in self.held and touches(c, m["src"]):
+                          if run(["docker", "pause", c["id"]])[0]:
+                              run(["docker", "kill", c["id"]])
+                          self.held[c["id"]] = c
+                  need, self.gone, ino = [], [], set()
+                  for s, theirs in m["src"].items():
+                      mine = listing(s)
+                      self.gone += [p for p in mine if p not in theirs]
+                      for p, o in theirs.items():
+                          l = mine.get(p)
+                          if not l or l[0] != o[0] or l[1] != o[1] or l[3:6] != o[3:6] or l[8] != o[8]:
+                              bad = True
+                          elif o[0] != "f":
+                              bad = False
+                          elif p in self.known:
+                              bad = self.known[p] != o[6]
+                          else:
+                              bad = o[6] > m["marker"] or l[6] >= self.restored or l[2] // 10**9 != o[2] // 10**9
+                          if bad:
+                              need.append(p)
+                              if l and l[0] != o[0]:
+                                  self.gone.append(p)
+                              if o[7]:
+                                  ino.add(o[7])
+                  self.all = {p: o for t in m["src"].values() for p, o in t.items()}
+                  if ino:
+                      have = set(need)
+                      need += [p for p, o in self.all.items() if o[7] in ino and p not in have]
+                  self.need = sorted(need)
+                  self.bytes = sum(self.cost.get(p, self.all[p][1]) for p in need)
+                  return self.bytes
+
+              def apply(self, limit, strict):
+                  big = [p for p in self.need if self.all[p][1] >= BIG and not self.all[p][7] and os.path.isfile(p) and not os.path.islink(p)]
+                  t, skip = time.time(), set(big)
+                  blocks = {p: block_hashes(p) for p in big}
+                  dest, size = self.job("delta", limit, {"paths": [p for p in self.need if p not in skip], "blocks": blocks})
+                  self.speed = max(1e6, size / max(0.5, time.time() - t)) if size > 5e6 else self.speed
+                  d = dest + ".d"
+                  shutil.rmtree(d, ignore_errors=True)
+                  os.makedirs(d, mode=0o700)
+                  subprocess.run(["tar", "-C", d, "-xf", dest], check=True)
+                  os.unlink(dest)
+                  for p in sorted(self.gone, reverse=True):
+                      if os.path.isdir(p) and not os.path.islink(p):
+                          shutil.rmtree(p, ignore_errors=True)
+                      elif os.path.lexists(p):
+                          os.unlink(p)
+                  subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-C", "/", "-xpf", f"{d}/files.tar.zst"], check=True, stderr=subprocess.DEVNULL)
+                  z = subprocess.Popen(["zstd", "-q", "-d", "-c", f"{d}/blocks.zst"], stdout=subprocess.PIPE)
+                  for p, sz, mt, mode, uid, gid, idx, lens in load(f"{d}/meta.json"):
+                      if p not in skip:
+                          raise RuntimeError(f"unexpected file {p}")
+                      with open(p, "r+b") as f:
+                          for i, n in zip(idx, lens):
+                              b = z.stdout.read(n)
+                              if len(b) != n:
+                                  raise RuntimeError("changed blocks were cut short")
+                              os.pwrite(f.fileno(), b, i * BLK)
+                          f.truncate(sz)
+                      os.chown(p, uid, gid)
+                      os.chmod(p, mode)
+                      os.utime(p, ns=(mt, mt))
+                      self.cost[p] = sum(lens)
+                  if z.stdout.read(1) or z.wait():
+                      raise RuntimeError("changed blocks are damaged")
+                  shutil.rmtree(d)
+                  bad = []
+                  for p in self.need:
+                      o = self.all[p]
+                      if o[0] != "f":
+                          continue
+                      try:
+                          st = os.lstat(p)
+                          same = st.st_size == o[1] and st.st_mtime_ns == o[2]
+                      except OSError:
+                          same = False
+                      # a file still being written when it was copied is fetched again in the next round
+                      self.known[p] = o[6] if same and (strict or o[6] <= self.m["synced"]) else None
+                      if not same:
+                          bad.append(p)
+                  if strict and bad:
+                      raise RuntimeError(f"{len(bad)} file(s) did not arrive intact, e.g. {bad[0]}")
+                  self.dirty |= {p for p in self.need + self.gone if self.all.get(p, ["f"])[0] != "d"}
+                  return size
+
+              def restart(self):
+                  hit = [c for c in self.held.values() if any("/wp-content/" not in p and touches(c, [p]) for p in self.dirty)]
+                  ids = {c["id"] for c in hit}
+                  rest = [i for i in self.held if i not in ids]
+                  if rest:
+                      run(["docker", "unpause"] + rest)
+                  restart(hit)
+                  return len(hit)
+
+
+          def restart(live):
+              if live:
+                  run(["docker", "kill"] + [c["id"] for c in live])
+              plain = [c for c in live if not c["service"]]       # Swarm replaces its own tasks
+              dbs = [c["id"] for c in plain if c["db"]]
+              if dbs:
+                  run(["docker", "start"] + dbs)
+                  end = time.time() + 25
+                  while time.time() < end and any(c["health"] == "starting" for c in containers() if c["id"] in dbs):
+                      time.sleep(0.5)
+              rest = [c["id"] for c in plain if not c["db"]]
+              if rest:
+                  run(["docker", "start"] + rest)
+
+
+          def final_delta():
+              """Copy everything that changed while the old runner still serves; hold writes only for the last few changes."""
+              x = Delta()
+              try:
+                  last, rounds = 0, 0
+                  while True:
+                      rounds += 1
+                      r = call("GET", "/state", f"syncing changes, round {rounds} (old runner still serving)")
+                      if r and r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      size = x.plan(x.job("manifest", 240)[0])
+                      eta = size / x.speed
+                      tight = bool(r) and r["remaining"] < LAST_CALL
+                      log(f"round {rounds}: {len(x.need)} changed item(s), {size / 1e6:,.1f} MB, about {eta:.0f}s to copy")
+                      if rounds > 1 and (eta < 4 or tight or (eta < 60 and (rounds >= 6 or size > 0.7 * last))):
+                          break
+                      if tight and eta > 100:
+                          raise RuntimeError("too much data keeps changing to finish in time")
+                      t = time.time()
+                      got = x.apply(900, False)
+                      log(f"round {rounds}: copied {got / 1e6:,.1f} MB in {time.time() - t:.0f}s")
+                      last = size
+                  t0 = time.time()
+                  send("/final", {"v": 3})
+                  while True:
+                      r = call("GET", "/state", "final sync")
+                      if r and r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if r and r["state"] == "frozen":
+                          break
+                      if time.time() - t0 > 60:
+                          raise RuntimeError("old runner could not freeze its apps")
+                      time.sleep(0.4)
+                  x.plan(x.job("final", 60, jid="final")[0])
+                  got = x.apply(110, True)
+                  n = x.restart()
+                  log(f"last changes: {got / 1e6:,.1f} MB, {n} container(s) restarted")
+                  ok = 0
+                  while ok < 2:
+                      miss = not_ready(True)
+                      ok = 0 if miss else ok + 1
+                      r = call("GET", "/state", "restarted with final data" + (": " + ", ".join(miss[:4]) if miss else ""))
+                      if r and r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if r and r["remaining"] < LAST_CALL - 120 and "panel" not in miss:
+                          break
+                      if time.time() - t0 > HOLD_MAX + 20:
+                          raise RuntimeError("apps did not come back after the final sync: " + ", ".join(miss[:4]))
+                      time.sleep(1)
+                  log(f"final data applied and verified; writes waited about {time.time() - t0:.0f}s")
+                  return 0
+              except StandDown as e:
+                  return stand_down(str(e))
+              except Exception as e:
+                  call("POST", "/fail", str(e))
+                  return stand_down(str(e))
+
+
           def final():
               if not load(PENDING)["token"].startswith("v2-"):
                   return 0
-              t0, r = time.time(), None
+              r = None
+              for _ in range(15):
+                  r = call("GET", "/state", "all apps ready")
+                  if r:
+                      break
+                  time.sleep(2)
+              if r and r.get("proto", 0) >= 3:
+                  return final_delta()
+              t0, r = time.time(), None           # old runner still on the previous workflow version
               call("POST", "/final", "requesting final sync")
               while time.time() - t0 < HOLD_MAX + 20:
                   r = call("GET", "/state", "final sync")
@@ -2393,6 +2825,8 @@ jobs:
             sleep 2
             sudo pkill -f '/tmp/handoff.py server' 2>/dev/null || true
             [ -f /tmp/cf_router/p2p_tunnel.pid ] && kill "$(cat /tmp/cf_router/p2p_tunnel.pid)" 2>/dev/null || true
+            [ -s /tmp/cf_router/paused_ids ] && xargs -r sudo docker unpause < /tmp/cf_router/paused_ids >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/cf_router/paused_ids /tmp/cf_router/no_heal /tmp/cf_router/job_*
             sudo rm -rf /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/final /tmp/cf_router/final.tar \
               /tmp/cf_router/p2p_fail /tmp/cf_router/p2p_draining /tmp/cf_router/p2p_tunnel.pid
           }
@@ -2656,7 +3090,7 @@ jobs:
                 rm -rf /tmp/bk_parts /tmp/bk_state
                 return 1
               fi
-              echo "$core_hash" > /tmp/cf_router/vol_hashes/_core
+              echo "$core_hash" > /tmp/bk_state/_core.done
               changed_count=$((changed_count + 1))
               shard_off=$((shard_off + 2))
             fi
@@ -2681,7 +3115,7 @@ jobs:
                   rm -rf /tmp/bk_parts /tmp/bk_state
                   return 1
                 fi
-                echo "$vhash" > "/tmp/cf_router/vol_hashes/vol_${vid}"
+                echo "$vhash" > "/tmp/bk_state/vol_${vid}.done"
                 changed_count=$((changed_count + 1))
                 shard_off=$((shard_off + 2))
               fi
@@ -2693,6 +3127,11 @@ jobs:
                 rm -rf /tmp/bk_parts /tmp/bk_state
                 return 1
               fi
+              # Mark targets as saved only once the manifest lists them; after a failure all of them are sent again
+              local dn
+              for dn in /tmp/bk_state/*.done; do
+                [ -e "$dn" ] && mv "$dn" "/tmp/cf_router/vol_hashes/$(basename "$dn" .done)"
+              done
             else
               echo "[SYNC-BACKUP:${why}] All volumes unchanged — 0 bytes uploaded."
             fi
@@ -2711,6 +3150,238 @@ jobs:
           fi
           BKEOF
           chmod +x /tmp/run_backup.sh
+
+          cat > /tmp/heal_apps.py << 'HEALEOF'
+          """One pass over every public app. A dead one gets a few targeted repairs, then one clear explanation."""
+          import http.client, json, os, re, subprocess, sys, time
+          from concurrent.futures import ThreadPoolExecutor
+
+          CTL = "/tmp/cf_router"
+          STATE = f"{CTL}/heal_state.json"
+          ROOTS = ["/etc/dokploy/compose", "/data/coolify/services", "/data/coolify/applications", "/data/coolify/databases"]
+          DYNAMIC = ["/etc/dokploy/traefik/dynamic", "/data/coolify/proxy/dynamic"]
+          DOWN = (0, 502, 503, 504)
+          DBS = re.compile(r"postgres|mysql|mariadb|mongo|redis|supabase", re.I)
+          START, FIRST, SECOND, GIVE_UP, EVERY = 2, 6, 11, 15, 60      # counted in passes of about 30 seconds
+
+
+          def run(cmd, timeout=60, cwd=None):
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+                  return r.returncode, r.stdout.strip()
+              except (OSError, subprocess.TimeoutExpired):
+                  return 1, ""
+
+
+          def say(msg):
+              print(f"[SELF-HEAL] {msg}", flush=True)
+
+
+          def notify(msg):
+              if os.access("/tmp/notify.sh", os.X_OK):
+                  subprocess.Popen(["/tmp/notify.sh", f"[SELF-HEAL] {msg}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+          def probe(host):
+              try:
+                  c = http.client.HTTPConnection("127.0.0.1", 80, timeout=5)
+                  c.request("GET", "/", headers={"Host": host})
+                  return c.getresponse().status
+              except (OSError, http.client.HTTPException):
+                  return 0
+
+
+          def hosts_in(rule):
+              return {h for grp in re.findall(r"Host\(([^)]*)\)", rule) for h in re.findall(r"`([^`]+)`", grp)}
+
+
+          def containers():
+              ids = run(["docker", "ps", "-aq"])[1].split()
+              try:
+                  return json.loads(run(["docker", "inspect", *ids])[1]) if ids else []
+              except ValueError:
+                  return []
+
+
+          def labels(c):
+              return c["Config"].get("Labels") or {}
+
+
+          def owners(host, cs):
+              """[(container, port the domain points to)]"""
+              res = []
+              for c in cs:
+                  lb = labels(c)
+                  for k, v in lb.items():
+                      m = re.fullmatch(r"traefik\.http\.routers\.(.+)\.rule", k)
+                      if m and host in hosts_in(v):
+                          svc = lb.get(f"traefik.http.routers.{m[1]}.service", m[1])
+                          res.append((c, lb.get(f"traefik.http.services.{svc}.loadbalancer.server.port", "")))
+                          break
+              return res
+
+
+          def files_with(host, roots, names):
+              for root in roots:
+                  for d, sub, files in os.walk(root):
+                      if d.count("/") - root.count("/") >= 3:
+                          sub[:] = []
+                      for n in files:
+                          if n.endswith(names):
+                              try:
+                                  with open(os.path.join(d, n), errors="replace") as f:
+                                      txt = f.read()
+                              except OSError:
+                                  continue
+                              if f"`{host}`" in txt:
+                                  yield os.path.join(d, n), txt
+
+
+          def routed_service(host):
+              """Apps routed by a Traefik file instead of labels: (service name, port)."""
+              for _, txt in files_with(host, DYNAMIC, (".yml", ".yaml")):
+                  m = re.search(r"url:\s*[\"']?https?://([\w.-]+):(\d+)", txt)
+                  if m:
+                      return m[1], m[2]
+              return None
+
+
+          def compose_up(host, own):
+              """Only this app's own stack."""
+              todo = {}
+              for c, _ in own:
+                  lb = labels(c)
+                  proj, d = lb.get("com.docker.compose.project"), lb.get("com.docker.compose.project.working_dir", "")
+                  cfg = [f for f in lb.get("com.docker.compose.project.config_files", "").split(",") if f]
+                  if proj and cfg and os.path.isdir(d) and all(os.path.isfile(f) for f in cfg):
+                      todo[proj] = (d, cfg)
+              if not todo:            # containers are gone, or were started from a path that no longer exists
+                  known = next((labels(c).get("com.docker.compose.project") for c, _ in own), None)
+                  for path, _ in files_with(host, ROOTS, ("docker-compose.yml", "docker-compose.yaml")):
+                      root = next(r for r in ROOTS if path.startswith(r + "/"))
+                      todo[known or path[len(root) + 1:].split("/")[0]] = (os.path.dirname(path), [path])
+                      break
+              for proj, (d, cfg) in todo.items():
+                  run(["docker", "compose", "-p", proj, *[a for f in cfg for a in ("-f", f)], "up", "-d"], 180, d)
+              return list(todo)
+
+
+          def age(c):
+              try:
+                  t = time.strptime(c["State"]["StartedAt"][:19], "%Y-%m-%dT%H:%M:%S")
+                  import calendar
+                  return time.time() - calendar.timegm(t)
+              except ValueError:
+                  return 0
+
+
+          def restart(host, own, codes):
+              """Restart what serves this domain, unless that would hurt a database or another working app."""
+              if os.path.exists(f"{CTL}/p2p_active"):
+                  return []
+              done = []
+              for c, _ in own:
+                  name = c["Name"].lstrip("/")
+                  shared = {h for k, v in labels(c).items() if k.endswith(".rule") for h in hosts_in(v)} - {host}
+                  if DBS.search(name) or any(codes.get(h, 0) not in DOWN for h in shared if h in codes):
+                      continue
+                  if c["State"].get("Running") and (age(c) < 120 or (c["State"].get("Health") or {}).get("Status") == "starting"):
+                      continue
+                  if run(["docker", "restart", name], 90)[0] == 0:
+                      done.append(name)
+              if not own:
+                  svc = routed_service(host)
+                  if svc and not DBS.search(svc[0]) and run(["docker", "service", "inspect", svc[0]])[0] == 0:
+                      if run(["docker", "service", "update", "--force", "--detach", svc[0]], 90)[0] == 0:
+                          done.append(svc[0])
+              return done
+
+
+          def listening(c):
+              """{port: reachable from outside the container}"""
+              res = {}
+              for f in ("tcp", "tcp6"):
+                  try:
+                      with open(f"/proc/{c['State']['Pid']}/net/{f}") as fh:
+                          rows = fh.read().splitlines()[1:]
+                  except OSError:
+                      continue
+                  for r in rows:
+                      p = r.split()
+                      if p[3] == "0A":
+                          ip, port = p[1].split(":")
+                          local = ip.endswith("7F") and len(ip) == 8 or ip == "00000000000000000000000001000000"
+                          if ip == "0B00007F":
+                              continue            # Docker's own DNS
+                          res[int(port, 16)] = res.get(int(port, 16), False) or not local
+              return res
+
+
+          def explain(own, host):
+              if not own:
+                  svc = routed_service(host)
+                  return f"the domain points to service {svc[0]} port {svc[1]}; check that it is running" if svc else "no container has this domain; redeploy the app or delete the domain"
+              c, port = own[0]
+              name = c["Name"].lstrip("/")
+              if not c["State"].get("Running"):
+                  return f"container {name} is not running (exit code {c['State'].get('ExitCode')}); check its log"
+              ls = listening(c)
+              seen = ", ".join(f"{p}{'' if ok else ' (127.0.0.1 only)'}" for p, ok in sorted(ls.items())) or "none"
+              if not port:
+                  return f"no port is set on the domain; container {name} listens on: {seen}"
+              if not port.isdigit() or int(port) not in ls:
+                  return f"the domain points to port {port} but nothing listens there in {name}; it listens on: {seen}"
+              if not ls[int(port)]:
+                  return f"{name} listens on port {port} only on 127.0.0.1; it must listen on 0.0.0.0"
+              return f"{name} listens on port {port} but does not answer HTTP there; the domain may need another port. It listens on: {seen}"
+
+
+          def main():
+              try:
+                  with open(f"{CTL}/app_map.txt") as f:
+                      apps = [l.rstrip("\n").split("\t") for l in f if "\t" in l]
+              except OSError:
+                  return
+              try:
+                  with open(STATE) as f:
+                      st = json.load(f)
+              except (OSError, ValueError):
+                  st = {}
+              with ThreadPoolExecutor(8) as ex:
+                  codes = dict(zip([a[0] for a in apps], ex.map(lambda a: probe(a[0]), apps)))
+              new, cs = {}, None
+              for host, pub in apps:
+                  code, n = codes[host], st.get(host, 0)
+                  if code not in DOWN:
+                      if n >= START:
+                          say(f"https://{pub} is back up (HTTP {code})")
+                      continue
+                  n += 1
+                  new[host] = n
+                  if n not in (START, FIRST, SECOND, GIVE_UP) and not (n > GIVE_UP and (n - GIVE_UP) % EVERY == 0):
+                      continue
+                  cs = containers()
+                  own = owners(host, cs)
+                  if n in (FIRST, SECOND):
+                      if code == 502:
+                          done = restart(host, own, codes)
+                          if done:
+                              say(f"https://{pub} still HTTP {code}; restarted {', '.join(done)}")
+                  elif n == GIVE_UP:
+                      why = explain(own, host)
+                      say(f"https://{pub} is still down (HTTP {code}) after repairs. Reason: {why}. Trying again every 30 min.")
+                      notify(f"https://{pub} is down (HTTP {code}): {why}")
+                  else:
+                      up = compose_up(host, own)
+                      if n == START:
+                          say(f"https://{pub} returned HTTP {code}; " + (f"starting its stack {', '.join(up)}" if up else "no compose stack found for it"))
+              with open(STATE, "w") as f:
+                  json.dump(new, f)
+
+
+          if __name__ == "__main__":
+              main()
+          HEALEOF
 
           discover_app_hosts() {
             {
@@ -2984,7 +3655,7 @@ jobs:
             sync_app_routes || true
             auto_patch_wordpress || true
 
-            if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
+            if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ] && [ ! -f /tmp/cf_router/no_heal ]; then
               NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
 
               # Layer 1: Ensure cf-auto-proxy & dokploy-traefik are alive
@@ -3047,31 +3718,9 @@ jobs:
                 /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
               done
 
-              # Layer 4: Live HTTP probe for every deployed app (restart compose stack if down twice in a row)
+              # Layer 4: Live HTTP probe for every deployed app (repairs only the app that is down, then backs off)
               if [ "$ELAPSED" -ge 90 ] && [ -s /tmp/cf_router/app_map.txt ]; then
-                while IFS=$'\t' read -r orig pub; do
-                  [ -z "$orig" ] && continue
-                  hcode=$(curl -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || echo "000")
-                  fcount_file="/tmp/cf_router/app_fail_${pub}"
-                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ]; then
-                    fc=$(($(cat "$fcount_file" 2>/dev/null || echo 0) + 1))
-                    echo "$fc" > "$fcount_file"
-                    if [ "$fc" -ge 2 ]; then
-                      echo "0" > "$fcount_file"
-                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing compose stacks up..."
-                      if sudo test -d /etc/dokploy/compose; then
-                        for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
-                          cdir=$(dirname "$cfile")
-                          pname=$(basename "$(dirname "$cdir")")
-                          sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
-                        done
-                      fi
-                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — auto-restarted" &
-                    fi
-                  else
-                    rm -f "$fcount_file"
-                  fi
-                done < /tmp/cf_router/app_map.txt
+                sudo python3 /tmp/heal_apps.py || true
               fi
             fi
 
